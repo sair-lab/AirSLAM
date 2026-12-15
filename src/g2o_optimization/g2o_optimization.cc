@@ -1108,8 +1108,10 @@ int SolvePnPWithCV(FramePtr frame, std::vector<MappointPtr>& mappoints,
   if(object_points.size() < 8) return 0;
 
   try{
-    cv::solvePnPRansac(object_points, image_points, camera_matrix, dist_coeffs, 
+    bool ok = cv::solvePnPRansac(object_points, image_points, camera_matrix, dist_coeffs,
         rotation_vector, translation_vector, false, 100, 20.0, 0.99, cv_inliers);
+    // on failure the output vectors are empty (Rodrigues below would throw) or the inlier set is degenerate
+    if(!ok || rotation_vector.empty() || translation_vector.empty() || cv_inliers.rows < 4) return 0;
   }catch(...){
     return 0;
   }
@@ -1733,9 +1735,13 @@ void GlobalBA(MapPtr _map, const OptimizationConfig& cfg, bool point_outlier_rej
     // 10. imu edges
     if(_map->IMUInit() && last_frame){
       PreinterationPtr preinteration = frame->GetIMUPreinteration();
-      if(!preinteration->Valid()) continue;
-
-      EdgeIMU* e_imu = new EdgeIMU(preinteration);
+      // without a valid preintegration the IMU chain is broken here: the next IMU edge must start at this frame, so
+      // last_frame is updated before skipping (otherwise the next edge would join two non-adjacent keyframes with a
+      // preintegration that only covers the last interval)
+      if(!preinteration->Valid()){
+        last_frame = frame;
+        continue;
+      }
 
       int last_frame_vertex_id = last_frame->GetFrameId();
       g2o::HyperGraph::Vertex *vp1 = optimizer.vertex(last_frame_vertex_id);
@@ -1747,8 +1753,12 @@ void GlobalBA(MapPtr _map, const OptimizationConfig& cfg, bool point_outlier_rej
       g2o::HyperGraph::Vertex *vg2 = optimizer.vertex(frame_vertex_id * 3 + 1 + max_line_id);
       g2o::HyperGraph::Vertex *va2 = optimizer.vertex(frame_vertex_id * 3 + 2 + max_line_id);
       g2o::HyperGraph::Vertex *vG = optimizer.vertex(gravity_direction_id);
-      if(!vp1 || !vv1 || !vg1 || !va1 || !vp2 || !vv2 || !vg2 || !va2  || !vG) continue;
+      if(!vp1 || !vv1 || !vg1 || !va1 || !vp2 || !vv2 || !vg2 || !va2  || !vG){
+        last_frame = frame;
+        continue;
+      }
 
+      EdgeIMU* e_imu = new EdgeIMU(preinteration);
       e_imu->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex *>(vp1));
       e_imu->setVertex(1, dynamic_cast<g2o::OptimizableGraph::Vertex *>(vv1));
       e_imu->setVertex(2, dynamic_cast<g2o::OptimizableGraph::Vertex *>(vg2));

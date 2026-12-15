@@ -20,6 +20,7 @@
 #include "NvInfer.h"
 #include "common.h"
 #include "half.h"
+#include "tensorrt_compat.h"
 #include <cassert>
 #include <cuda_runtime_api.h>
 #include <iostream>
@@ -250,15 +251,15 @@ namespace tensorrt_buffer
             // Full Dims implies no batch size.
             assert(engine->hasImplicitBatchDimension() || mBatchSize == 0);
             // Create host and device buffers
-            for (int i = 0; i < mEngine->getNbBindings(); i++)
+            for (int i = 0; i < tensorrt_compat::GetNbBindings(mEngine.get()); i++)
             {
-                auto dims = context ? context->getBindingDimensions(i) : mEngine->getBindingDimensions(i);
+                auto dims = tensorrt_compat::GetBindingDimensions(mEngine.get(), context, i);
                 size_t vol = context || !mBatchSize ? 1 : static_cast<size_t>(mBatchSize);
-                nvinfer1::DataType type = mEngine->getBindingDataType(i);
-                int vecDim = mEngine->getBindingVectorizedDim(i);
+                nvinfer1::DataType type = tensorrt_compat::GetBindingDataType(mEngine.get(), i);
+                int vecDim = tensorrt_compat::GetBindingVectorizedDim(mEngine.get(), i);
                 if (-1 != vecDim) // i.e., 0 != lgScalarsPerVector
                 {
-                    int scalarsPerVec = mEngine->getBindingComponentsPerElement(i);
+                    int scalarsPerVec = tensorrt_compat::GetBindingComponentsPerElement(mEngine.get(), i);
                     dims.d[vecDim] = divUp(dims.d[vecDim], scalarsPerVec);
                     vol *= scalarsPerVec;
                 }
@@ -312,7 +313,7 @@ namespace tensorrt_buffer
         //!
         size_t size(const std::string& tensorName) const
         {
-            int index = mEngine->getBindingIndex(tensorName.c_str());
+            int index = tensorrt_compat::GetBindingIndex(mEngine.get(), tensorName.c_str());
             if (index == -1)
                 return kINVALID_SIZE_VALUE;
             return mManagedBuffers[index]->hostBuffer.nbBytes();
@@ -384,7 +385,7 @@ namespace tensorrt_buffer
     private:
         void* getBuffer(const bool isHost, const std::string& tensorName) const
         {
-            int index = mEngine->getBindingIndex(tensorName.c_str());
+            int index = tensorrt_compat::GetBindingIndex(mEngine.get(), tensorName.c_str());
             if (index == -1)
                 return nullptr;
             return (isHost ? mManagedBuffers[index]->hostBuffer.data() : mManagedBuffers[index]->deviceBuffer.data());
@@ -392,7 +393,7 @@ namespace tensorrt_buffer
 
         void memcpyBuffers(const bool copyInput, const bool deviceToHost, const bool async, const cudaStream_t& stream = 0)
         {
-            for (int i = 0; i < mEngine->getNbBindings(); i++)
+            for (int i = 0; i < tensorrt_compat::GetNbBindings(mEngine.get()); i++)
             {
                 void* dstPtr
                         = deviceToHost ? mManagedBuffers[i]->hostBuffer.data() : mManagedBuffers[i]->deviceBuffer.data();
@@ -400,7 +401,8 @@ namespace tensorrt_buffer
                         = deviceToHost ? mManagedBuffers[i]->deviceBuffer.data() : mManagedBuffers[i]->hostBuffer.data();
                 const size_t byteSize = mManagedBuffers[i]->hostBuffer.nbBytes();
                 const cudaMemcpyKind memcpyType = deviceToHost ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
-                if ((copyInput && mEngine->bindingIsInput(i)) || (!copyInput && !mEngine->bindingIsInput(i)))
+                if ((copyInput && tensorrt_compat::BindingIsInput(mEngine.get(), i))
+                    || (!copyInput && !tensorrt_compat::BindingIsInput(mEngine.get(), i)))
                 {
                     if (async)
                         CHECK(cudaMemcpyAsync(dstPtr, srcPtr, byteSize, memcpyType, stream));

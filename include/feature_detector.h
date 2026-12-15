@@ -24,10 +24,21 @@ public:
       Eigen::Matrix<float, 259, Eigen::Dynamic> & right_features, std::vector<Eigen::Vector4d>& left_lines, 
       std::vector<Eigen::Vector4d>& right_lines, Eigen::Matrix<float, 259, Eigen::Dynamic>& junctions);
 
+  // true: keyframes use PLNet (points, lines, junctions); false: SuperPoint (points only)
+  bool UsePLNet() const { return _use_plnet; }
+
 private:
+  // Detects points (and, with PLNet, lines and junctions) on one image with the keyframe detector.
+  bool DetectKeyframeFeatures(cv::Mat& image, Eigen::Matrix<float, 259, Eigen::Dynamic> &features,
+      std::vector<Eigen::Vector4d>& lines, Eigen::Matrix<float, 259, Eigen::Dynamic>& junctions, bool junction_detection);
+
   PLNetConfig _plnet_config;
+  bool _use_plnet;
+  bool _use_superpoint;  // normal frames
   SuperPointPtr _superpoint;
+#if AIRSLAM_PLNET_SUPPORTED
   PLNetPtr _plnet;
+#endif
 };
 
 typedef std::shared_ptr<FeatureDetector> FeatureDetectorPtr;

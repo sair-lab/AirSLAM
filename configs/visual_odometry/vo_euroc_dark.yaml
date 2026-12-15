@@ -1,4 +1,5 @@
 plnet:
+  use_plnet: -1        # keyframes: 1 PLNet (points + lines), 0 SuperPoint (points only), -1 PLNet if TensorRT >= 8.6
   use_superpoint: 1
   max_keypoints: 350
   keypoint_threshold: 0.0035

@@ -26,8 +26,10 @@ class EdgeSE3ProjectPoint
   bool isDepthPositive();
 
   Eigen::Vector2d cam_project(const Eigen::Vector3d& point) const;
-  // Eigen::Matrix<double, 2, 3> cam_projection_jacobian(const Eigen::Vector3d &point) const;
-  // virtual void linearizeOplus();
+  Eigen::Matrix<double, 2, 3> cam_projection_jacobian(const Eigen::Vector3d &point) const;
+  // analytic Jacobians (pose: right-multiplied body-frame update of VIPose::Update); without them g2o falls back to
+  // numerical differentiation (2 x 9 extra computeError() per edge and iteration)
+  virtual void linearizeOplus();
 
   double fx, fy, cx, cy;
 };
@@ -45,8 +47,10 @@ class EdgeSE3ProjectStereoPoint
   bool isDepthPositive();
 
   Eigen::Vector3d cam_project(const Eigen::Vector3d& point) const;
-  // Eigen::Matrix<double, 2, 3> cam_projection_jacobian(const Eigen::Vector3d &point) const;
-  // virtual void linearizeOplus();
+  Eigen::Matrix<double, 2, 3> cam_projection_jacobian(const Eigen::Vector3d &point) const;
+  // analytic Jacobians (pose: right-multiplied body-frame update of VIPose::Update); without them g2o falls back to
+  // numerical differentiation (2 x 9 extra computeError() per edge and iteration)
+  virtual void linearizeOplus();
   
   double fx, fy, cx, cy, bf;
 };

@@ -126,26 +126,26 @@ bool SuperPointLightGlue::infer(const Eigen::Matrix<float, 258, Eigen::Dynamic> 
     }
   }
 
-  assert(engine_->getNbBindings() == 5);
+  assert(tensorrt_compat::GetNbBindings(engine_.get()) == 5);
 
-  const int keypoints_0_index = engine_->getBindingIndex(lightglue_config_.input_tensor_names[0].c_str());
-  const int keypoints_1_index = engine_->getBindingIndex(lightglue_config_.input_tensor_names[1].c_str());
-  const int descriptors_0_index = engine_->getBindingIndex(lightglue_config_.input_tensor_names[2].c_str());
-  const int descriptors_1_index = engine_->getBindingIndex(lightglue_config_.input_tensor_names[3].c_str());
-  //    const int scores_index = engine_->getBindingIndex(
+  const int keypoints_0_index = tensorrt_compat::GetBindingIndex(engine_.get(), lightglue_config_.input_tensor_names[0].c_str());
+  const int keypoints_1_index = tensorrt_compat::GetBindingIndex(engine_.get(), lightglue_config_.input_tensor_names[1].c_str());
+  const int descriptors_0_index = tensorrt_compat::GetBindingIndex(engine_.get(), lightglue_config_.input_tensor_names[2].c_str());
+  const int descriptors_1_index = tensorrt_compat::GetBindingIndex(engine_.get(), lightglue_config_.input_tensor_names[3].c_str());
+  //    const int scores_index = tensorrt_compat::GetBindingIndex(engine_.get(), 
   //            lightglue_config_.output_tensor_names[0].c_str());
 
-  context_->setBindingDimensions(keypoints_0_index, nvinfer1::Dims3(1, features0.cols(), 2));
-  context_->setBindingDimensions(keypoints_1_index, nvinfer1::Dims3(1, features1.cols(), 2));
-  context_->setBindingDimensions(descriptors_0_index, nvinfer1::Dims3(1, features0.cols(), 256));
-  context_->setBindingDimensions(descriptors_1_index, nvinfer1::Dims3(1, features1.cols(), 256));
-  //    context_->setBindingDimensions(scores_index, nvinfer1::Dims3(1, features0.cols(), features1.cols()));
+  tensorrt_compat::SetBindingDimensions(engine_.get(), context_.get(), keypoints_0_index, nvinfer1::Dims3(1, features0.cols(), 2));
+  tensorrt_compat::SetBindingDimensions(engine_.get(), context_.get(), keypoints_1_index, nvinfer1::Dims3(1, features1.cols(), 2));
+  tensorrt_compat::SetBindingDimensions(engine_.get(), context_.get(), descriptors_0_index, nvinfer1::Dims3(1, features0.cols(), 256));
+  tensorrt_compat::SetBindingDimensions(engine_.get(), context_.get(), descriptors_1_index, nvinfer1::Dims3(1, features1.cols(), 256));
+  //    tensorrt_compat::SetBindingDimensions(engine_.get(), context_.get(), scores_index, nvinfer1::Dims3(1, features0.cols(), features1.cols()));
 
-  keypoints_0_dims_ = context_->getBindingDimensions(keypoints_0_index);
-  keypoints_1_dims_ = context_->getBindingDimensions(keypoints_1_index);
-  descriptors_0_dims_ = context_->getBindingDimensions(descriptors_0_index);
-  descriptors_1_dims_ = context_->getBindingDimensions(descriptors_1_index);
-  //    scores_dims_ = context_->getBindingDimensions(scores_index);
+  keypoints_0_dims_ = tensorrt_compat::GetBindingDimensions(engine_.get(), context_.get(), keypoints_0_index);
+  keypoints_1_dims_ = tensorrt_compat::GetBindingDimensions(engine_.get(), context_.get(), keypoints_1_index);
+  descriptors_0_dims_ = tensorrt_compat::GetBindingDimensions(engine_.get(), context_.get(), descriptors_0_index);
+  descriptors_1_dims_ = tensorrt_compat::GetBindingDimensions(engine_.get(), context_.get(), descriptors_1_index);
+  //    scores_dims_ = tensorrt_compat::GetBindingDimensions(engine_.get(), context_.get(), scores_index);
 
   BufferManager buffers(engine_, 0, context_.get());
 

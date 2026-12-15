@@ -11,6 +11,7 @@
 #include <g2o/types/slam3d/types_slam3d.h>
 #include <g2o/types/slam3d_addons/types_slam3d_addons.h>
 
+#include "stage_times.h"
 #include "map.h"
 #include "utils.h"
 #include "line_processor.h"
@@ -111,8 +112,12 @@ void Map::InsertKeyframe(FramePtr frame){
   if(_keyframes.size() < 2){
     imu_init_frame = frame;
   }else{
-    LocalMapOptimization(frame);
+    {
+      ScopedStage stage("mapping.local_map_optimization");
+      LocalMapOptimization(frame);
+    }
     if(!IMUInit() && _camera->UseIMU()){
+      ScopedStage stage("mapping.imu_initialization");
       InitializeIMU(frame);
     }
   }
@@ -753,8 +758,11 @@ void Map::LocalMapOptimization(FramePtr new_frame){
     }
   }
 
-  LocalmapOptimization(poses, points, lines, velocities, biases, camera_list, mono_point_constraints, 
-      stereo_point_constraints, mono_line_constraints, stereo_line_constraints, imu_constraints, Rwg, _backend_optimization_config);
+  {
+    ScopedStage stage("mapping.local_ba_solve");
+    LocalmapOptimization(poses, points, lines, velocities, biases, camera_list, mono_point_constraints, 
+        stereo_point_constraints, mono_line_constraints, stereo_line_constraints, imu_constraints, Rwg, _backend_optimization_config);
+  }
 
   // erase point outliers
   std::vector<std::pair<FramePtr, MappointPtr>> outliers;
@@ -1348,7 +1356,10 @@ int Map::RemoveInValidMappoints(){
       for(auto& obverser : obversers){
         int frame_id = obverser.first;
         int kpt_idx = obverser.second;
-        _keyframes[frame_id]->RemoveMappoint(kpt_idx);
+        // the observer may be a deleted keyframe: operator[] would insert a null pointer and dereference it
+        auto it_kf = _keyframes.find(frame_id);
+        if(it_kf == _keyframes.end() || !it_kf->second) continue;
+        it_kf->second->RemoveMappoint(kpt_idx);
       }
       _mappoints.erase(it_mpt++);
     }
@@ -1373,7 +1384,9 @@ int Map::RemoveInValidMaplines(){
       for(auto& obverser : obversers){
         int frame_id = obverser.first;
         int line2d_idx = obverser.second;
-        _keyframes[frame_id]->RemoveMapline(line2d_idx);
+        auto it_kf = _keyframes.find(frame_id);
+        if(it_kf == _keyframes.end() || !it_kf->second) continue;
+        it_kf->second->RemoveMapline(line2d_idx);
       }
       _maplines.erase(it_mpl++);
     }

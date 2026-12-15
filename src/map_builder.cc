@@ -19,6 +19,7 @@
 #include "map.h"
 #include "g2o_optimization/g2o_optimization.h"
 #include "timer.h"
+#include "stage_times.h"
 #include "debug.h"
 
 MapBuilder::MapBuilder(VisualOdometryConfigs& configs, ros::NodeHandle nh): _shutdown(false), _feature_thread_stop(false), 
@@ -66,6 +67,7 @@ void MapBuilder::ExtractFeatureThread(){
     _data_buffer.pop();
     _buffer_mutex.unlock();
 
+    StageTimes::Clock::time_point t_frame = StageTimes::Clock::now();
     int frame_id = input_data->index;
     double timestamp = input_data->time;
     cv::Mat image_left_rect = input_data->image_left.clone();
@@ -82,8 +84,11 @@ void MapBuilder::ExtractFeatureThread(){
     FrameType frame_type;
     if(!_init || _insert_next_keyframe){
       Eigen::Matrix<float, 259, Eigen::Dynamic> junctions;
+      StageTimes::Clock::time_point t = StageTimes::Clock::now();
       _feature_detector->Detect(image_left_rect, image_right_rect, left_features, right_features, left_lines, right_lines, junctions);
+      t = GlobalStageTimes().Lap("feature.detect_stereo", t);
       _point_matcher->MatchingPoints(left_features, right_features, stereo_matches, false);
+      GlobalStageTimes().Lap("feature.match_stereo", t);
       frame->AddLeftFeatures(left_features, left_lines);
       good_stereo_point = frame->AddRightFeatures(right_features, right_lines, stereo_matches);
       frame_type = _init ? FrameType::KeyFrame : FrameType::InitializationFrame;
@@ -91,18 +96,25 @@ void MapBuilder::ExtractFeatureThread(){
       frame->AddJunctions(junctions);
       // SaveLineDetectionResult(image_left_rect, left_lines, _configs.saving_dir, std::to_string(frame->GetFrameId()));
     }else{
-      _feature_detector->Detect(image_left_rect, left_features);
+      {
+        ScopedStage stage("feature.detect_left");
+        _feature_detector->Detect(image_left_rect, left_features);
+      }
       frame->AddLeftFeatures(left_features, left_lines);
       frame_type = FrameType::NormalFrame;
     }
 
     if(_init){
       const Eigen::Matrix<float, 259, Eigen::Dynamic> features_last_keyframe = _last_keyframe_feature->GetAllFeatures();
-      _point_matcher->MatchingPoints(features_last_keyframe, left_features, matches, true);
+      {
+        ScopedStage stage("feature.match_keyframe");
+        _point_matcher->MatchingPoints(features_last_keyframe, left_features, matches, true);
+      }
       int enough_match = AddKeyframeCheck(_last_keyframe_feature, frame, matches);
 
       if(enough_match == 0){  // try to insert this frame as keyframe
         if(frame_type == FrameType::NormalFrame){
+          ScopedStage stage("feature.detect_right_extra");
           _feature_detector->Detect(image_right_rect, right_features);
           _point_matcher->MatchingPoints(left_features, right_features, stereo_matches, false);
           good_stereo_point = frame->AddRightFeatures(right_features, right_lines, stereo_matches);
@@ -139,6 +151,8 @@ void MapBuilder::ExtractFeatureThread(){
     if(frame_type != FrameType::NormalFrame){
       _last_keyframe_feature = frame;
     }
+    GlobalStageTimes().Lap(frame_type == FrameType::NormalFrame ? "feature.frame_total.normal" : 
+        "feature.frame_total.keyframe", t_frame);
 
     while(_tracking_data_buffer.size() > 5){
       usleep(2000);
@@ -204,7 +218,9 @@ void MapBuilder::TrackingThread(){
     _preinteration_keyframe.AddBatchData(batch_imu_data, ref_keyframe->GetTimestamp(), timestamp);
     frame->SetIMUPreinteration(_preinteration_keyframe);
 
+    StageTimes::Clock::time_point t_track = StageTimes::Clock::now();
     int track_inliers = TrackFrame(ref_keyframe, frame, matches, _preinteration_keyframe);
+    GlobalStageTimes().Lap("tracking.track_frame", t_track);
 
     frame->SetPreviousFrame(ref_keyframe);
 
@@ -214,12 +230,16 @@ void MapBuilder::TrackingThread(){
 
     if(frame_type == FrameType::KeyFrame){
       std::cout << "insert keyframe, id = " << frame->GetFrameId() << std::endl;
+      ScopedStage stage("tracking.insert_keyframe");
       InsertKeyframe(frame);
       _last_keyframe_tracking = frame;
       _last_keyimage = image_left_rect;
     }
 
-    PublishFrame(frame, image_left_rect, frame_type, matches);
+    {
+      ScopedStage stage("tracking.publish_frame");
+      PublishFrame(frame, image_left_rect, frame_type, matches);
+    }
   }  
 
   _stop_mutex.lock();
@@ -554,6 +574,10 @@ void MapBuilder::SaveTrajectory(){
 
 void MapBuilder::SaveTrajectory(std::string file_path){
   _map->SaveKeyframeTrajectory(file_path);
+}
+
+void MapBuilder::SaveStageTimes(const std::string& file_path){
+  GlobalStageTimes().Save(file_path);
 }
 
 void MapBuilder::SaveMap(const std::string& map_root){

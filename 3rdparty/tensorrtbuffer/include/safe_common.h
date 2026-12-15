@@ -110,7 +110,9 @@ namespace tensorrt_buffer
     {
         if (vecDim >= 0)
         {
-            dims.d[vecDim] = roundUp(dims.d[vecDim], comps);
+            using DimsValue = std::remove_reference_t<decltype(dims.d[vecDim])>;
+            dims.d[vecDim] = static_cast<DimsValue>(
+                    roundUp<int64_t>(dims.d[vecDim], static_cast<int64_t>(comps)));
         }
         return tensorrt_buffer::volume(dims) * std::max(batch, 1);
     }

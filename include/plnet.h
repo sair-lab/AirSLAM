@@ -2,38 +2,61 @@
 #define PLNET_PLNET_H
 
 #include <NvInfer.h>
-#include <NvOnnxParser.h>
 
 #include <Eigen/Core>
+#include <map>
 #include <memory>
 #include <opencv2/opencv.hpp>
 #include <string>
+#include <vector>
 
-#include "3rdparty/tensorrtbuffer/include/buffers.h"
 #include "read_configs.h"
+#include "tensorrt_compat.h"
 
-using tensorrt_buffer::TensorRTUniquePtr;
+// PLNet runs as one TensorRT engine built from output/plnet.onnx (see scripts/merge_plnet_onnx.py). The engine has
+// outputs whose size depends on the data (the detected lines), which needs TensorRT >= 8.6
+// (AIRSLAM_PLNET_SUPPORTED). With an older TensorRT, FeatureDetector uses SuperPoint for all frames.
+#if AIRSLAM_PLNET_SUPPORTED
 
 class PLNet {
  public:
   PLNet(PLNetConfig& plnet_config);
+  ~PLNet();
 
   bool build();
 
-  bool infer(const cv::Mat &image, Eigen::Matrix<float, 259, Eigen::Dynamic> &features, 
+  bool infer(const cv::Mat &image, Eigen::Matrix<float, 259, Eigen::Dynamic> &features,
       std::vector<Eigen::Vector4d>& lines, Eigen::Matrix<float, 259, Eigen::Dynamic>& junctions, bool junction_detection = false);
 
-  void save_engine();
-
-  bool deserialize_engine();
-
  private:
+  // device memory of one engine output; TensorRT asks for it once the output size is known
+  class OutputBuffer : public nvinfer1::IOutputAllocator {
+   public:
+    ~OutputBuffer() override;
+#if NV_TENSORRT_MAJOR >= 10
+    void* reallocateOutputAsync(char const* name, void* current, uint64_t size, uint64_t alignment,
+                                cudaStream_t stream) noexcept override;
+#else
+    void* reallocateOutput(char const* name, void* current, uint64_t size, uint64_t alignment) noexcept override;
+#endif
+    void notifyShape(char const* name, nvinfer1::Dims const& dims) noexcept override;
+    size_t Volume() const;
+
+    void* device = nullptr;
+    uint64_t capacity = 0;
+    nvinfer1::Dims dims{};
+    std::vector<float> host;
+  };
+
   PLNetConfig plnet_config_;
 
-  std::shared_ptr<nvinfer1::ICudaEngine> engine0_;
-  std::shared_ptr<nvinfer1::IExecutionContext> context0_;
-  std::shared_ptr<nvinfer1::ICudaEngine> engine1_;
-  std::shared_ptr<nvinfer1::IExecutionContext> context1_;
+  std::unique_ptr<nvinfer1::IRuntime> runtime_;
+  std::unique_ptr<nvinfer1::ICudaEngine> engine_;
+  std::unique_ptr<nvinfer1::IExecutionContext> context_;
+  cudaStream_t stream_ = nullptr;
+  void* input_device_ = nullptr;
+  std::vector<float> input_host_;
+  std::map<std::string, std::unique_ptr<OutputBuffer>> outputs_;
 
   int input_width;
   int input_height;
@@ -41,43 +64,19 @@ class PLNet {
   int resized_height;
 
   float w_scale;
-  float h_scale; 
+  float h_scale;
 
-  int feature_width;
-  int feature_height;
+  bool build_engine();
+  bool load_engine();
 
+  bool process_image(const cv::Mat &image);
 
-  int image_input_index_;
-  int juncs_pred_index_;
-  int lines_pred_index_;
-  int idx_lines_for_junctions_index_;
-  int inverse_index_;
-  int is_keep_index_index_;
-  int loi_features_index_;
-  int loi_features_thin_index_;
-  int loi_features_aux_index_;
-
-
-  std::vector<int> is_keep_index_;
-  std::vector<int> inverse_;
-  std::vector<std::pair<int, int>> idx_lines_for_junctions_unique_;
-
-  bool construct_network_stage1(TensorRTUniquePtr<nvinfer1::IBuilder> &builder, TensorRTUniquePtr<nvinfer1::INetworkDefinition> &network,
-                         TensorRTUniquePtr<nvinfer1::IBuilderConfig> &config, TensorRTUniquePtr<nvonnxparser::IParser> &parser) const;
-
-  bool construct_network_stage2(TensorRTUniquePtr<nvinfer1::IBuilder> &builder, TensorRTUniquePtr<nvinfer1::INetworkDefinition> &network,
-                             TensorRTUniquePtr<nvinfer1::IBuilderConfig> &config, TensorRTUniquePtr<nvonnxparser::IParser> &parser) const;
-
-  bool process_image(const tensorrt_buffer::BufferManager &buffers, const cv::Mat &image);
-
-  bool process_output(const tensorrt_buffer::BufferManager &buffers, Eigen::Matrix<float, 259, Eigen::Dynamic> &features, 
+  bool process_output(Eigen::Matrix<float, 259, Eigen::Dynamic> &features,
       std::vector<Eigen::Vector4d>& lines, Eigen::Matrix<float, 259, Eigen::Dynamic>& junctions, bool junction_detection);
-
-  bool wireframe_matcher(const float* iskeep, const float* idx_junc_to_end_min, const float* idx_junc_to_end_max);
 
   bool keypoints_decoder(const float* scores, const float* descriptors, Eigen::Matrix<float, 259, Eigen::Dynamic> &features);
 
-  bool junction_detector(const float* scores, const float* descriptors, 
+  bool junction_detector(const float* scores, const float* descriptors,
       std::vector<std::vector<bool>>& junction_map, Eigen::Matrix<float, 259, Eigen::Dynamic> &junctions);
 
   std::vector<size_t> sort_indexes(std::vector<float> &data);
@@ -89,4 +88,6 @@ class PLNet {
 };
 
 typedef std::shared_ptr<PLNet> PLNetPtr;
+
+#endif  // AIRSLAM_PLNET_SUPPORTED
 #endif  // PLNET_PLNET_H

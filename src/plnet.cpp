@@ -3,247 +3,192 @@
 //
 #include "plnet.h"
 
-#include <memory>
-#include <opencv2/opencv.hpp>
-#include <unordered_map>
-#include <utility>
-#include <chrono>
+#if AIRSLAM_PLNET_SUPPORTED
 
-#include "NvInferPlugin.h"
+#include <NvInferPlugin.h>
+#include <NvOnnxParser.h>
+#include <cuda_runtime_api.h>
+
+#include <algorithm>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <numeric>
+#include <utility>
+
+#include "3rdparty/tensorrtbuffer/include/logger.h"
+#include "stage_times.h"
 
 using namespace tensorrt_log;
-using namespace tensorrt_buffer;
 
-PLNet::PLNet(PLNetConfig& plnet_config) : plnet_config_(plnet_config), engine0_(nullptr), 
-    engine1_(nullptr), resized_width(512), resized_height(512){
+namespace {
+const char* kInputName = "input";
+const char* kOutputNames[] = {"scores", "descriptors", "lines_adjusted", "scores_line"};
+}  // namespace
+
+PLNet::OutputBuffer::~OutputBuffer() {
+  if (device) cudaFree(device);
+}
+
+#if NV_TENSORRT_MAJOR >= 10
+void* PLNet::OutputBuffer::reallocateOutputAsync(char const*, void*, uint64_t size, uint64_t, cudaStream_t) noexcept {
+#else
+void* PLNet::OutputBuffer::reallocateOutput(char const*, void*, uint64_t size, uint64_t) noexcept {
+#endif
+  size = std::max<uint64_t>(size, 1);
+  if (size > capacity) {
+    if (device) cudaFree(device);
+    device = nullptr;
+    capacity = 0;
+    if (cudaMalloc(&device, size) != cudaSuccess) return nullptr;
+    capacity = size;
+  }
+  return device;
+}
+
+void PLNet::OutputBuffer::notifyShape(char const*, nvinfer1::Dims const& d) noexcept {
+  dims = d;
+}
+
+size_t PLNet::OutputBuffer::Volume() const {
+  size_t volume = 1;
+  for (int i = 0; i < dims.nbDims; ++i) volume *= std::max<int64_t>(dims.d[i], 0);
+  return volume;
+}
+
+PLNet::PLNet(PLNetConfig& plnet_config) : plnet_config_(plnet_config), resized_width(512), resized_height(512){
   setReportableSeverity(Logger::Severity::kINTERNAL_ERROR);
-  feature_width = resized_width / 4;
-  feature_height = resized_height / 4;
+}
+
+PLNet::~PLNet() {
+  context_.reset();
+  engine_.reset();
+  runtime_.reset();
+  if (input_device_) cudaFree(input_device_);
+  if (stream_) cudaStreamDestroy(stream_);
 }
 
 bool PLNet::build() {
-  if (deserialize_engine()) {
-    if (!context0_) {
-      context0_ = TensorRTUniquePtr<nvinfer1::IExecutionContext>(engine0_->createExecutionContext());
-      if (!context0_) {
-        return false;
-      }
-    }
+  // the model's ScatterElements with reduction (first line candidate of each junction pair) is a TensorRT plugin
+  if (!initLibNvInferPlugins(&gLogger.getTRTLogger(), "")) return false;
+  runtime_.reset(nvinfer1::createInferRuntime(gLogger.getTRTLogger()));
+  if (!runtime_) return false;
+  if (!load_engine() && !build_engine()) {
+    std::cout << "PLNet: cannot build the engine from " << plnet_config_.plnet_onnx << std::endl;
+    return false;
+  }
+  context_.reset(engine_->createExecutionContext());
+  if (!context_) return false;
+  if (cudaStreamCreate(&stream_) != cudaSuccess) return false;
 
-    image_input_index_ = engine0_->getBindingIndex("input");
-    if (!context1_) {
-      context1_ = TensorRTUniquePtr<nvinfer1::IExecutionContext>(engine1_->createExecutionContext());
-      if (!context1_) {
-        return false;
-      }
-    }
-
-    juncs_pred_index_ = engine1_->getBindingIndex("juncs_pred");
-    lines_pred_index_ = engine1_->getBindingIndex("lines_pred");
-    idx_lines_for_junctions_index_ = engine1_->getBindingIndex("idx_lines_for_junctions");
-    inverse_index_ = engine1_->getBindingIndex("inverse");
-    is_keep_index_index_ = engine1_->getBindingIndex("iskeep_index");
-    loi_features_index_ = engine1_->getBindingIndex("loi_features");
-    loi_features_thin_index_ = engine1_->getBindingIndex("loi_features_thin");
-    loi_features_aux_index_ = engine1_->getBindingIndex("loi_features_aux");
-    return true;
-  }
-  auto builder_stage1 = TensorRTUniquePtr<nvinfer1::IBuilder>(nvinfer1::createInferBuilder(gLogger.getTRTLogger()));
-  if (!builder_stage1) {
-    return false;
-  }
-  const auto explicit_batch = 1U << static_cast<uint32_t>(nvinfer1::NetworkDefinitionCreationFlag::kEXPLICIT_BATCH);
-  auto network_stage1 = TensorRTUniquePtr<nvinfer1::INetworkDefinition>(builder_stage1->createNetworkV2(explicit_batch));
-  if (!network_stage1) {
-    return false;
-  }
-  auto config_stage1 = TensorRTUniquePtr<nvinfer1::IBuilderConfig>(builder_stage1->createBuilderConfig());
-  if (!config_stage1) {
-    return false;
-  }
-  auto parser_stage1 = TensorRTUniquePtr<nvonnxparser::IParser>(nvonnxparser::createParser(*network_stage1, gLogger.getTRTLogger()));
-  if (!parser_stage1) {
-    return false;
-  }
-
-  auto profile_stage1 = builder_stage1->createOptimizationProfile();
-  if (!profile_stage1) {
-    return false;
-  }
-  profile_stage1->setDimensions("input", nvinfer1::OptProfileSelector::kMIN, nvinfer1::Dims4(1, 1, 100, 100));
-  profile_stage1->setDimensions("input", nvinfer1::OptProfileSelector::kOPT, nvinfer1::Dims4(1, 1, 512, 512));
-  profile_stage1->setDimensions("input", nvinfer1::OptProfileSelector::kMAX, nvinfer1::Dims4(1, 1, 1500, 1500));
-  config_stage1->addOptimizationProfile(profile_stage1);
-
-  auto constructed_stage1 = construct_network_stage1(builder_stage1, network_stage1, config_stage1, parser_stage1);
-  if (!constructed_stage1) {
-    return false;
-  }
-  auto profile_stream_stage1 = makeCudaStream();
-  if (!profile_stream_stage1) {
-    return false;
-  }
-  config_stage1->setProfileStream(*profile_stream_stage1);
-  TensorRTUniquePtr<nvinfer1::IHostMemory> plan_stage1{builder_stage1->buildSerializedNetwork(*network_stage1, *config_stage1)};
-  if (!plan_stage1) {
-    return false;
-  }
-  TensorRTUniquePtr<nvinfer1::IRuntime> runtime_stage1{nvinfer1::createInferRuntime(gLogger.getTRTLogger())};
-  if (!runtime_stage1) {
-    return false;
-  }
-  engine0_ = std::shared_ptr<nvinfer1::ICudaEngine>(runtime_stage1->deserializeCudaEngine(plan_stage1->data(), plan_stage1->size()));
-  if (!engine0_) {
-    return false;
-  }
-
-  if (!context0_) {
-    context0_ = TensorRTUniquePtr<nvinfer1::IExecutionContext>(engine0_->createExecutionContext());
-    if (!context0_) {
+  input_host_.resize(resized_width * resized_height);
+  if (cudaMalloc(&input_device_, input_host_.size() * sizeof(float)) != cudaSuccess) return false;
+  if (!context_->setInputShape(kInputName, nvinfer1::Dims4(1, 1, resized_height, resized_width))) return false;
+  if (!context_->setTensorAddress(kInputName, input_device_)) return false;
+  for (const char* name : kOutputNames) {
+    auto& output = outputs_[name];
+    output.reset(new OutputBuffer());
+    if (!context_->setOutputAllocator(name, output.get())) {
+      std::cout << "PLNet: the engine has no output " << name << std::endl;
       return false;
     }
   }
-
-  image_input_index_ = engine0_->getBindingIndex("input");
-
-  auto builder_stage2 = TensorRTUniquePtr<nvinfer1::IBuilder>(nvinfer1::createInferBuilder(gLogger.getTRTLogger()));
-  if (!builder_stage2) {
-    return false;
-  }
-  auto network_stage2 = TensorRTUniquePtr<nvinfer1::INetworkDefinition>(builder_stage2->createNetworkV2(explicit_batch));
-  if (!network_stage2) {
-    return false;
-  }
-  auto config_stage2 = TensorRTUniquePtr<nvinfer1::IBuilderConfig>(builder_stage2->createBuilderConfig());
-  if (!config_stage2) {
-    return false;
-  }
-  auto parser_stage2 = TensorRTUniquePtr<nvonnxparser::IParser>(nvonnxparser::createParser(*network_stage2, gLogger.getTRTLogger()));
-  if (!parser_stage2) {
-    return false;
-  }
-
-  auto profile_stage2 = builder_stage2->createOptimizationProfile();
-  if (!profile_stage2) {
-    return false;
-  }
-  profile_stage2->setDimensions("juncs_pred", nvinfer1::OptProfileSelector::kMIN, nvinfer1::Dims2(1, 2));
-  profile_stage2->setDimensions("juncs_pred", nvinfer1::OptProfileSelector::kOPT, nvinfer1::Dims2(250, 2));
-  profile_stage2->setDimensions("juncs_pred", nvinfer1::OptProfileSelector::kMAX, nvinfer1::Dims2(500, 2));
-  profile_stage2->setDimensions("lines_pred", nvinfer1::OptProfileSelector::kMIN, nvinfer1::Dims2(1, 4));
-  profile_stage2->setDimensions("lines_pred", nvinfer1::OptProfileSelector::kOPT, nvinfer1::Dims2(20000, 4));
-  profile_stage2->setDimensions("lines_pred", nvinfer1::OptProfileSelector::kMAX, nvinfer1::Dims2(50000, 4));
-  profile_stage2->setDimensions("idx_lines_for_junctions", nvinfer1::OptProfileSelector::kMIN, nvinfer1::Dims2(1, 2));
-  profile_stage2->setDimensions("idx_lines_for_junctions", nvinfer1::OptProfileSelector::kOPT, nvinfer1::Dims2(20000, 2));
-  profile_stage2->setDimensions("idx_lines_for_junctions", nvinfer1::OptProfileSelector::kMAX, nvinfer1::Dims2(50000, 2));
-  profile_stage2->setDimensions("inverse", nvinfer1::OptProfileSelector::kMIN, nvinfer1::Dims2(1, 1));
-  profile_stage2->setDimensions("inverse", nvinfer1::OptProfileSelector::kOPT, nvinfer1::Dims2(20000, 1));
-  profile_stage2->setDimensions("inverse", nvinfer1::OptProfileSelector::kMAX, nvinfer1::Dims2(50000, 1));
-  profile_stage2->setDimensions("iskeep_index", nvinfer1::OptProfileSelector::kMIN, nvinfer1::Dims2(1, 1));
-  profile_stage2->setDimensions("iskeep_index", nvinfer1::OptProfileSelector::kOPT, nvinfer1::Dims2(20000, 1));
-  profile_stage2->setDimensions("iskeep_index", nvinfer1::OptProfileSelector::kMAX, nvinfer1::Dims2(50000, 1));
-  profile_stage2->setDimensions("loi_features", nvinfer1::OptProfileSelector::kMIN, nvinfer1::Dims4(1, 16, 16, 16));
-  profile_stage2->setDimensions("loi_features", nvinfer1::OptProfileSelector::kOPT, nvinfer1::Dims4(1, 128, 128, 128));
-  profile_stage2->setDimensions("loi_features", nvinfer1::OptProfileSelector::kMAX, nvinfer1::Dims4(1, 512, 512, 512));
-  profile_stage2->setDimensions("loi_features_thin", nvinfer1::OptProfileSelector::kMIN, nvinfer1::Dims4(1, 4, 16, 16));
-  profile_stage2->setDimensions("loi_features_thin", nvinfer1::OptProfileSelector::kOPT, nvinfer1::Dims4(1, 4, 128, 128));
-  profile_stage2->setDimensions("loi_features_thin", nvinfer1::OptProfileSelector::kMAX, nvinfer1::Dims4(1, 4, 512, 512));
-  profile_stage2->setDimensions("loi_features_aux", nvinfer1::OptProfileSelector::kMIN, nvinfer1::Dims4(1, 4, 16, 16));
-  profile_stage2->setDimensions("loi_features_aux", nvinfer1::OptProfileSelector::kOPT, nvinfer1::Dims4(1, 4, 128, 128));
-  profile_stage2->setDimensions("loi_features_aux", nvinfer1::OptProfileSelector::kMAX, nvinfer1::Dims4(1, 4, 512, 512));
-  config_stage2->addOptimizationProfile(profile_stage2);
-
-  auto constructed_stage2 = construct_network_stage2(builder_stage2, network_stage2, config_stage2, parser_stage2);
-  if (!constructed_stage2) {
-    return false;
-  }
-  auto profile_stream_stage2 = makeCudaStream();
-  if (!profile_stream_stage2) {
-    return false;
-  }
-  config_stage2->setProfileStream(*profile_stream_stage2);
-  TensorRTUniquePtr<nvinfer1::IHostMemory> plan_stage2{builder_stage2->buildSerializedNetwork(*network_stage2, *config_stage2)};
-  if (!plan_stage2) {
-    return false;
-  }
-  TensorRTUniquePtr<nvinfer1::IRuntime> runtime_stage2{nvinfer1::createInferRuntime(gLogger.getTRTLogger())};
-  if (!runtime_stage2) {
-    return false;
-  }
-  engine1_ = std::shared_ptr<nvinfer1::ICudaEngine>(runtime_stage2->deserializeCudaEngine(plan_stage2->data(), plan_stage2->size()));
-  if (!engine1_) {
-    return false;
-  }
-  save_engine();
-
-  if (!context1_) {
-    context1_ = TensorRTUniquePtr<nvinfer1::IExecutionContext>(engine1_->createExecutionContext());
-    if (!context1_) {
-      return false;
-    }
-  }
-
-  juncs_pred_index_ = engine1_->getBindingIndex("juncs_pred");
-  lines_pred_index_ = engine1_->getBindingIndex("lines_pred");
-  idx_lines_for_junctions_index_ = engine1_->getBindingIndex("idx_lines_for_junctions");
-  inverse_index_ = engine1_->getBindingIndex("inverse");
-  is_keep_index_index_ = engine1_->getBindingIndex("iskeep_index");
-  loi_features_index_ = engine1_->getBindingIndex("loi_features");
-  loi_features_thin_index_ = engine1_->getBindingIndex("loi_features_thin");
-  loi_features_aux_index_ = engine1_->getBindingIndex("loi_features_aux");
-
   return true;
 }
 
-
-bool PLNet::construct_network_stage1(TensorRTUniquePtr<nvinfer1::IBuilder> &builder, TensorRTUniquePtr<nvinfer1::INetworkDefinition> &network,
-                              TensorRTUniquePtr<nvinfer1::IBuilderConfig> &config, TensorRTUniquePtr<nvonnxparser::IParser> &parser) const {
-  auto parsed = parser->parseFromFile(plnet_config_.plnet_s0_onnx.c_str(), static_cast<int>(gLogger.getReportableSeverity()));
-  if (!parsed) {
+bool PLNet::build_engine() {
+  std::unique_ptr<nvinfer1::IBuilder> builder(nvinfer1::createInferBuilder(gLogger.getTRTLogger()));
+  if (!builder) return false;
+#if NV_TENSORRT_MAJOR >= 10
+  const uint32_t network_flags = 0;  // explicit batch is the only mode
+#else
+  const uint32_t network_flags = 1U << static_cast<uint32_t>(nvinfer1::NetworkDefinitionCreationFlag::kEXPLICIT_BATCH);
+#endif
+  std::unique_ptr<nvinfer1::INetworkDefinition> network(builder->createNetworkV2(network_flags));
+  std::unique_ptr<nvinfer1::IBuilderConfig> config(builder->createBuilderConfig());
+  std::unique_ptr<nvonnxparser::IParser> parser(nvonnxparser::createParser(*network, gLogger.getTRTLogger()));
+  if (!network || !config || !parser) return false;
+  if (!parser->parseFromFile(plnet_config_.plnet_onnx.c_str(), static_cast<int>(nvinfer1::ILogger::Severity::kERROR))) {
+    for (int i = 0; i < parser->getNbErrors(); ++i) std::cout << "PLNet: " << parser->getError(i)->desc() << std::endl;
     return false;
   }
+
+  bool merged = false;
+  for (int i = 0; i < network->getNbOutputs(); ++i) merged |= std::string(network->getOutput(i)->getName()) == "lines_adjusted";
+  if (!merged) {
+    std::cout << "PLNet: " << plnet_config_.plnet_onnx << " is not a merged model (scripts/merge_plnet_onnx.py)" << std::endl;
+    return false;
+  }
+  // FP32 with TF32 matrix math, as the former stage-0 engine. FP16 is not used: the builder then computes parts of
+  // stage 0 in FP16 (layer precision constraints do not hold for all layers), which changes the detected lines.
   config->setFlag(nvinfer1::BuilderFlag::kTF32);
-  enableDLA(builder.get(), config.get(), -1);
+
+  // one input size: with a range of sizes the TensorRT 10.8 builder fails on the stage-1 reshapes whose size depends
+  // on the number of lines
+  const nvinfer1::Dims4 input_dims(1, 1, resized_height, resized_width);
+  nvinfer1::IOptimizationProfile* profile = builder->createOptimizationProfile();
+  profile->setDimensions(kInputName, nvinfer1::OptProfileSelector::kMIN, input_dims);
+  profile->setDimensions(kInputName, nvinfer1::OptProfileSelector::kOPT, input_dims);
+  profile->setDimensions(kInputName, nvinfer1::OptProfileSelector::kMAX, input_dims);
+  config->addOptimizationProfile(profile);
+
+  std::cout << "PLNet: building the TensorRT engine (once, takes several minutes)" << std::endl;
+  std::unique_ptr<nvinfer1::IHostMemory> plan(builder->buildSerializedNetwork(*network, *config));
+  if (!plan) return false;
+  engine_.reset(runtime_->deserializeCudaEngine(plan->data(), plan->size()));
+  if (!engine_) return false;
+  std::ofstream file(plnet_config_.plnet_engine, std::ios::binary);
+  if (file) file.write(reinterpret_cast<const char*>(plan->data()), plan->size());
   return true;
 }
 
-bool PLNet::construct_network_stage2(TensorRTUniquePtr<nvinfer1::IBuilder> &builder, TensorRTUniquePtr<nvinfer1::INetworkDefinition> &network,
-                                  TensorRTUniquePtr<nvinfer1::IBuilderConfig> &config, TensorRTUniquePtr<nvonnxparser::IParser> &parser) const {
-  auto parsed = parser->parseFromFile(plnet_config_.plnet_s1_onnx.c_str(), static_cast<int>(gLogger.getReportableSeverity()));
-  if (!parsed) {
+bool PLNet::load_engine() {
+  // a missing, truncated or incompatible engine file returns false, so that build() rebuilds it from the ONNX model
+  std::ifstream file(plnet_config_.plnet_engine, std::ios::binary | std::ios::ate);
+  if (!file.is_open()) return false;
+  size_t size = file.tellg();
+  file.seekg(0, std::ios::beg);
+  std::vector<char> plan(size);
+  file.read(plan.data(), size);
+  if (size == 0 || !file) return false;
+  engine_.reset(runtime_->deserializeCudaEngine(plan.data(), size));
+  if (!engine_ || engine_->getNbIOTensors() != 1 + int(sizeof(kOutputNames) / sizeof(kOutputNames[0]))) return false;
+  // the engine is built for one input size
+  nvinfer1::Dims dims = engine_->getProfileShape(kInputName, 0, nvinfer1::OptProfileSelector::kMAX);
+  if (dims.nbDims != 4 || dims.d[2] != resized_height || dims.d[3] != resized_width) {
+    engine_.reset();
     return false;
   }
-  config->setFlag(nvinfer1::BuilderFlag::kFP16);
-  enableDLA(builder.get(), config.get(), -1);
   return true;
 }
 
-bool PLNet::infer(const cv::Mat &image, Eigen::Matrix<float, 259, Eigen::Dynamic> &features, 
+bool PLNet::infer(const cv::Mat &image, Eigen::Matrix<float, 259, Eigen::Dynamic> &features,
     std::vector<Eigen::Vector4d>& lines, Eigen::Matrix<float, 259, Eigen::Dynamic>& junctions, bool junction_detection) {
+  if (!context_) return false;
+  StageTimes::Clock::time_point t = StageTimes::Clock::now();
+  if (!process_image(image)) return false;
+  if (cudaMemcpyAsync(input_device_, input_host_.data(), input_host_.size() * sizeof(float),
+                      cudaMemcpyHostToDevice, stream_) != cudaSuccess) return false;
+  t = GlobalStageTimes().Lap("plnet.input", t);
 
-  context0_->setBindingDimensions(image_input_index_, nvinfer1::Dims4(1, 1, resized_height, resized_width));
+  if (!context_->enqueueV3(stream_)) return false;
+  if (cudaStreamSynchronize(stream_) != cudaSuccess) return false;
+  t = GlobalStageTimes().Lap("plnet.execute", t);
 
-  BufferManager buffers0(engine0_, 0, context0_.get());
-
-  if (!process_image(buffers0, image)) {
-    return false;
+  for (auto& kv : outputs_) {
+    OutputBuffer& output = *kv.second;
+    output.host.resize(output.Volume());
+    if (output.host.empty()) continue;
+    if (cudaMemcpyAsync(output.host.data(), output.device, output.host.size() * sizeof(float),
+                        cudaMemcpyDeviceToHost, stream_) != cudaSuccess) return false;
   }
-  buffers0.copyInputToDevice();
+  if (cudaStreamSynchronize(stream_) != cudaSuccess) return false;
+  GlobalStageTimes().Lap("plnet.output", t);
 
-  bool status = context0_->executeV2(buffers0.getDeviceBindings().data());
-  if (!status) {
-    return false;
-  }
-  buffers0.copyOutputToHost();
-
-  if (!process_output(buffers0, features, lines, junctions, junction_detection)) {
-    return false;
-  }
-           
-  return true;
+  return process_output(features, lines, junctions, junction_detection);
 }
 
-bool PLNet::process_image(const BufferManager &buffers, const cv::Mat &image) {
+bool PLNet::process_image(const cv::Mat &image) {
   if (image.empty()) return false;
 
   input_width = image.cols;
@@ -252,7 +197,7 @@ bool PLNet::process_image(const BufferManager &buffers, const cv::Mat &image) {
   w_scale = (float)input_width / resized_width;
   h_scale = (float)input_height / resized_height;
 
-  auto *host_data_buffer = static_cast<float *>(buffers.getHostBuffer("input"));
+  float* host_data_buffer = input_host_.data();
 
   cv::Mat resized_image;
   cv::resize(image, resized_image, cv::Size(resized_width, resized_height));
@@ -263,43 +208,6 @@ bool PLNet::process_image(const BufferManager &buffers, const cv::Mat &image) {
     for (int col = 0; col < resized_width; ++col) {
       host_data_buffer[row_shift + col] = float(ptr[0]) / 255.0;
       ptr++;
-    }
-  }
-
-  return true;
-}
-
-bool PLNet::wireframe_matcher(const float* iskeep, const float* idx_junc_to_end_min, const float* idx_junc_to_end_max){
-  is_keep_index_.clear();
-  idx_lines_for_junctions_unique_.clear();
-  inverse_.clear();
-
-  for (int i = 0; i < 3 * feature_height * feature_width; ++i) {
-    if(iskeep[i] > 0){
-      is_keep_index_.push_back(i);
-    }
-  }
-
-  int unique_id = 1;
-  const int JN = 300; // top k junction number
-  std::vector<std::vector<int> > unique_map(JN, std::vector<int>(JN, 0));
-  for(auto &index : is_keep_index_) {
-    int x = (int)idx_junc_to_end_min[index];
-    int y = (int)idx_junc_to_end_max[index];
-
-    if(unique_map[x][y] <= 0){
-      unique_map[x][y] = unique_id++;
-    }
-    inverse_.push_back(unique_map[x][y]-1);
-  }
-
-  idx_lines_for_junctions_unique_.resize((unique_id-1));
-  for (int i = 0; i < JN; ++i) {
-    for (int j = 0; j < JN; ++j) {
-      int value = unique_map[i][j];
-      if(value){
-        idx_lines_for_junctions_unique_[value-1] = std::make_pair(j, i);
-      }
     }
   }
 
@@ -447,78 +355,24 @@ bool PLNet::junction_detector(const float* scores, const float* descriptors,
   return true;
 }
 
-bool PLNet::process_output(const BufferManager &buffers, Eigen::Matrix<float, 259, Eigen::Dynamic> &features, 
+bool PLNet::process_output(Eigen::Matrix<float, 259, Eigen::Dynamic> &features,
     std::vector<Eigen::Vector4d>& lines, Eigen::Matrix<float, 259, Eigen::Dynamic>& junctions, bool junction_detection) {
-
-  auto *iskeep = static_cast<float *>(buffers.getHostBuffer("iskeep"));                            // 1x3x128x128
-  auto *idx_junc_to_end_min = static_cast<float *>(buffers.getHostBuffer("idx_junc_to_end_min"));  // 1x3x128x128
-  auto *idx_junc_to_end_max = static_cast<float *>(buffers.getHostBuffer("idx_junc_to_end_max"));  // 1x3x128x128
-  auto *juncs_pred = static_cast<float *>(buffers.getHostBuffer("juncs_pred"));                    // 1x3x128x128
-  auto *lines_pred = static_cast<float *>(buffers.getHostBuffer("lines_pred"));                    // 1x3x128x128
-  auto *loi_features = static_cast<float *>(buffers.getHostBuffer("loi_features"));                // 1x3x128x128
-  auto *loi_features_thin = static_cast<float *>(buffers.getHostBuffer("loi_features_thin"));      // 1x3x128x128
-  auto *loi_features_aux = static_cast<float *>(buffers.getHostBuffer("loi_features_aux"));        // 1x3x128x128
-  auto *scores = static_cast<float *>(buffers.getHostBuffer("scores"));                            // 1x512x512
-  auto *descriptors = static_cast<float *>(buffers.getHostBuffer("descriptors"));                  // 1x256x64x64
-
-  if(!wireframe_matcher(iskeep, idx_junc_to_end_min, idx_junc_to_end_max)){
+  StageTimes::Clock::time_point t = StageTimes::Clock::now();
+  float *scores = outputs_["scores"]->host.data();                                // 512x512
+  const float *descriptors = outputs_["descriptors"]->host.data();                // 256x64x64
+  const float *line_ajusted_hbuffer = outputs_["lines_adjusted"]->host.data();    // num_lines x 4
+  const float *scores_line_hbuffer = outputs_["scores_line"]->host.data();        // num_lines
+  const int num_lines = static_cast<int>(outputs_["scores_line"]->host.size());
+  if (outputs_["scores"]->host.size() != size_t(resized_width * resized_height) ||
+      outputs_["descriptors"]->host.size() != size_t(256 * (resized_width / 8) * (resized_height / 8)) ||
+      outputs_["lines_adjusted"]->host.size() != size_t(4 * num_lines)) {
+    std::cout << "PLNet: unexpected output sizes" << std::endl;
     return false;
   }
-
-  context1_->setBindingDimensions(juncs_pred_index_, nvinfer1::Dims2(300, 2));
-  context1_->setBindingDimensions(lines_pred_index_, nvinfer1::Dims2(128 * 128 * 3, 4));
-  context1_->setBindingDimensions(idx_lines_for_junctions_index_, nvinfer1::Dims2((int)idx_lines_for_junctions_unique_.size(), 2));
-  context1_->setBindingDimensions(inverse_index_, nvinfer1::Dims2((int)inverse_.size(), 1));
-  context1_->setBindingDimensions(is_keep_index_index_, nvinfer1::Dims2((int)is_keep_index_.size(), 1));
-  context1_->setBindingDimensions(loi_features_index_, nvinfer1::Dims4(1, 128, 128, 128));
-  context1_->setBindingDimensions(loi_features_thin_index_, nvinfer1::Dims4(1, 4, 128, 128));
-  context1_->setBindingDimensions(loi_features_aux_index_, nvinfer1::Dims4(1, 4, 128, 128));
-
-  BufferManager buffers1(engine1_, 0, context1_.get());
-
-  auto *juncs_pred_hbuffer = static_cast<float *>(buffers1.getHostBuffer("juncs_pred"));
-  auto *lines_pred_hbuffer = static_cast<float *>(buffers1.getHostBuffer("lines_pred"));
-  auto *idx_lines_for_junctions_hbuffer = static_cast<float *>(buffers1.getHostBuffer("idx_lines_for_junctions"));
-  auto *inverse_hbuffer = static_cast<float *>(buffers1.getHostBuffer("inverse"));
-  auto *iskeep_index_hbuffer = static_cast<float *>(buffers1.getHostBuffer("iskeep_index"));
-  auto *loi_features_hbuffer = static_cast<float *>(buffers1.getHostBuffer("loi_features"));
-  auto *loi_features_thin_hbuffer = static_cast<float *>(buffers1.getHostBuffer("loi_features_thin"));
-  auto *loi_features_aux_hbuffer = static_cast<float *>(buffers1.getHostBuffer("loi_features_aux"));
-
-  memcpy(juncs_pred_hbuffer, juncs_pred, 300 * 2 * sizeof(float));
-  memcpy(lines_pred_hbuffer, lines_pred, 128 * 128 * 3 * 4 * sizeof(float));
-  memcpy(loi_features_hbuffer, loi_features, 128 * 128 * 128 * sizeof(float));
-  memcpy(loi_features_thin_hbuffer, loi_features_thin, 128 * 128 * 4 * sizeof(float));
-  memcpy(loi_features_aux_hbuffer, loi_features_aux, 128 * 128 * 4 * sizeof(float));
-
-  int index = 0;
-  for (auto &i : idx_lines_for_junctions_unique_) {
-    idx_lines_for_junctions_hbuffer[index] = (float)i.first;
-    idx_lines_for_junctions_hbuffer[index + 1] = (float)i.second;
-    index = index + 2;
-  }
-
-  for (int i = 0; i < is_keep_index_.size(); ++i) {
-    iskeep_index_hbuffer[i] = (float)is_keep_index_[i];
-  }
-
-  for (int i = 0; i < inverse_.size(); ++i) {
-    inverse_hbuffer[i] = (float)inverse_[i];
-  }
-
-  buffers1.copyInputToDevice();
-  bool status = context1_->executeV2(buffers1.getDeviceBindings().data());
-  if (!status) {
-    return false;
-  }
-  buffers1.copyOutputToHost();
-
-  auto *line_ajusted_hbuffer = static_cast<float *>(buffers1.getHostBuffer("lines_adjusted"));
-  auto *scores_line_hbuffer = static_cast<float *>(buffers1.getHostBuffer("scores_line"));
 
   std::vector<std::vector<bool>> junction_map(resized_height, std::vector<bool>(resized_width, false));
   const float length_square_threshold = plnet_config_.line_length_threshold * plnet_config_.line_length_threshold;
-  for (int i = 0; i < idx_lines_for_junctions_unique_.size(); ++i) {
+  for (int i = 0; i < num_lines; ++i) {
     if (scores_line_hbuffer[i] < 0.5) continue;
 
     float x1 = line_ajusted_hbuffer[i * 4] * 4;
@@ -580,65 +434,9 @@ bool PLNet::process_output(const BufferManager &buffers, Eigen::Matrix<float, 25
     lines[i][2] *= w_scale;
     lines[i][3] *= h_scale;
   }
+  GlobalStageTimes().Lap("plnet.postprocess", t);
 
   return true;
 }
 
-void PLNet::save_engine() {
-  if (engine0_ != nullptr) {
-    nvinfer1::IHostMemory *data = engine0_->serialize();
-    std::ofstream file(plnet_config_.plnet_s0_engine, std::ios::binary);
-    if (!file) return;
-    file.write(reinterpret_cast<const char *>(data->data()), data->size());
-  }
-  if (engine1_ != nullptr) {
-    nvinfer1::IHostMemory *data = engine1_->serialize();
-    std::ofstream file(plnet_config_.plnet_s1_engine, std::ios::binary);
-    if (!file) return;
-    file.write(reinterpret_cast<const char *>(data->data()), data->size());
-  }
-}
-
-bool PLNet::deserialize_engine() {
-  std::ifstream file0(plnet_config_.plnet_s0_engine, std::ios::binary);
-  std::ifstream file1(plnet_config_.plnet_s1_engine, std::ios::binary);
-  bool deserialize0 = false;
-  bool deserialize1 = false;
-  if (file0.is_open()) {
-    file0.seekg(0, std::ifstream::end);
-    size_t size = file0.tellg();
-    file0.seekg(0, std::ifstream::beg);
-    char *model_stream = new char[size];
-    file0.read(model_stream, size);
-    file0.close();
-    nvinfer1::IRuntime *runtime = nvinfer1::createInferRuntime(gLogger);
-    if (runtime == nullptr) {
-      delete[] model_stream;
-    }
-    engine0_ = std::shared_ptr<nvinfer1::ICudaEngine>(runtime->deserializeCudaEngine(model_stream, size));
-    if (engine0_ == nullptr) {
-      delete[] model_stream;
-    }
-    delete[] model_stream;
-    deserialize0 = true;
-  }
-  if (file1.is_open()) {
-    file1.seekg(0, std::ifstream::end);
-    size_t size = file1.tellg();
-    file1.seekg(0, std::ifstream::beg);
-    char *model_stream = new char[size];
-    file1.read(model_stream, size);
-    file1.close();
-    nvinfer1::IRuntime *runtime = nvinfer1::createInferRuntime(gLogger);
-    if (runtime == nullptr) {
-      delete[] model_stream;
-    }
-    engine1_ = std::shared_ptr<nvinfer1::ICudaEngine>(runtime->deserializeCudaEngine(model_stream, size));
-    if (engine1_ == nullptr) {
-      delete[] model_stream;
-    }
-    delete[] model_stream;
-    deserialize1 = true;
-  }
-  return deserialize0 && deserialize1;
-}
+#endif  // AIRSLAM_PLNET_SUPPORTED

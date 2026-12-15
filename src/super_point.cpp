@@ -2,6 +2,7 @@
 // Created by haoyuefan on 2021/9/22.
 //
 #include "super_point.h"
+#include "stage_times.h"
 #include <utility>
 #include <unordered_map>
 #include <opencv2/opencv.hpp>
@@ -108,6 +109,7 @@ bool SuperPoint::infer(const cv::Mat &image_, Eigen::Matrix<float, 259, Eigen::D
         }
     }
 
+    StageTimes::Clock::time_point t = StageTimes::Clock::now();
     input_height = image_.rows;
     input_width = image_.cols;
     h_scale = (float)input_height / resized_height;
@@ -115,11 +117,11 @@ bool SuperPoint::infer(const cv::Mat &image_, Eigen::Matrix<float, 259, Eigen::D
     cv::Mat image;
     cv::resize(image_, image, cv::Size(resized_width, resized_height));
 
-    assert(engine_->getNbBindings() == 3);
+    assert(tensorrt_compat::GetNbBindings(engine_.get()) == 3);
 
-    const int input_index = engine_->getBindingIndex(super_point_config_.input_tensor_names[0].c_str());
+    const int input_index = tensorrt_compat::GetBindingIndex(engine_.get(), super_point_config_.input_tensor_names[0].c_str());
 
-    context_->setBindingDimensions(input_index, nvinfer1::Dims4(1, 1, image.rows, image.cols));
+    tensorrt_compat::SetBindingDimensions(engine_.get(), context_.get(), input_index, nvinfer1::Dims4(1, 1, image.rows, image.cols));
 
     BufferManager buffers(engine_, 0, context_.get());
     
@@ -129,16 +131,20 @@ bool SuperPoint::infer(const cv::Mat &image_, Eigen::Matrix<float, 259, Eigen::D
     }
 
     buffers.copyInputToDevice();
+    t = GlobalStageTimes().Lap("superpoint.input", t);
 
     bool status = context_->executeV2(buffers.getDeviceBindings().data());
     if (!status) {
         return false;
     }
+    t = GlobalStageTimes().Lap("superpoint.execute", t);
 
     buffers.copyOutputToHost();
+    t = GlobalStageTimes().Lap("superpoint.output", t);
     if (!process_output(buffers, features)) {
         return false;
     }
+    GlobalStageTimes().Lap("superpoint.postprocess", t);
 
     return true;
 }

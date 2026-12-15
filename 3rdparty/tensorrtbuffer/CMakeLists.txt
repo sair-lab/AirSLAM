@@ -16,7 +16,10 @@ include_directories(
 
 set(LIBRARY_OUTPUT_PATH ${PROJECT_SOURCE_DIR}/lib)
 
-add_library(tensorrtbuffer SHARED src/logger.cpp src/sample_options.cpp src/sample_utils.cpp)
-
+# AirSLAM only relies on BufferManager/common utilities plus the shared logger.
+# The heavier NVIDIA sample helper sources pull in deprecated TRT10-removed APIs
+# (legacy parsers, fully-connected layer helpers, etc.), so we keep this target
+# limited to the pieces the project actually uses.
+add_library(tensorrtbuffer SHARED src/logger.cpp)
 
 

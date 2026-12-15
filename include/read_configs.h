@@ -10,11 +10,13 @@ struct PLNetConfig{
   std::string superpoint_onnx;
   std::string superpoint_engine;
 
-  std::string plnet_s0_onnx;
-  std::string plnet_s0_engine;
-  std::string plnet_s1_onnx;
-  std::string plnet_s1_engine;
+  std::string plnet_onnx;
+  std::string plnet_engine;
 
+  // Keyframe features: 1 = PLNet (points + lines), 0 = SuperPoint (points only, no lines and junctions),
+  // -1 (or missing) = PLNet if the TensorRT version supports it (>= 8.6), otherwise SuperPoint.
+  int use_plnet;
+  // Normal frames: 1 = SuperPoint, 0 = the keyframe detector (PLNet when it is used).
   int use_superpoint;
 
   int max_keypoints;
@@ -26,6 +28,7 @@ struct PLNetConfig{
 
   PLNetConfig() {}
   void Load(const YAML::Node& plnet_node){
+    use_plnet = plnet_node["use_plnet"] ? plnet_node["use_plnet"].as<int>() : -1;
     use_superpoint = plnet_node["use_superpoint"].as<int>();
 
     max_keypoints = plnet_node["max_keypoints"].as<int>();
@@ -37,15 +40,10 @@ struct PLNetConfig{
   }
 
   void SetModelPath(std::string model_dir){
-    if(use_superpoint){
-      superpoint_onnx = ConcatenateFolderAndFileName(model_dir, "superpoint_v1_sim_int32.onnx");
-      superpoint_engine = ConcatenateFolderAndFileName(model_dir, "superpoint_v1_sim_int32.engine");
-    }
-
-    plnet_s0_onnx = ConcatenateFolderAndFileName(model_dir, "plnet_s0.onnx");
-    plnet_s0_engine = ConcatenateFolderAndFileName(model_dir, "plnet_s0.engine");
-    plnet_s1_onnx = ConcatenateFolderAndFileName(model_dir, "plnet_s1.onnx");
-    plnet_s1_engine = ConcatenateFolderAndFileName(model_dir, "plnet_s1.engine");
+    superpoint_onnx = ConcatenateFolderAndFileName(model_dir, "superpoint_v1_sim_int32.onnx");
+    superpoint_engine = ConcatenateFolderAndFileName(model_dir, "superpoint_v1_sim_int32.engine");
+    plnet_onnx = ConcatenateFolderAndFileName(model_dir, "plnet.onnx");
+    plnet_engine = ConcatenateFolderAndFileName(model_dir, "plnet.engine");
   }
 
 };

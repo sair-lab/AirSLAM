@@ -5,7 +5,22 @@
 #include "utils.h"
 
 FeatureDetector::FeatureDetector(const PLNetConfig& plnet_config) : _plnet_config(plnet_config){
-  if(_plnet_config.use_superpoint){
+  // keyframe detector: PLNet if configured so, or by default when this TensorRT version can run it
+#if AIRSLAM_PLNET_SUPPORTED
+  _use_plnet = (_plnet_config.use_plnet != 0);
+#else
+  if(_plnet_config.use_plnet > 0){
+    std::cout << "Error: plnet.use_plnet = 1, but this build has no PLNet (it needs TensorRT >= 8.6, found "
+              << NV_TENSORRT_MAJOR << "." << NV_TENSORRT_MINOR << "). Set plnet.use_plnet to 0 or -1." << std::endl;
+    exit(1);
+  }
+  _use_plnet = false;
+#endif
+  _use_superpoint = _plnet_config.use_superpoint || !_use_plnet;
+  std::cout << "Feature detector: keyframes " << (_use_plnet ? "PLNet (points and lines)" : "SuperPoint (points only, no lines)")
+            << ", other frames " << (_use_superpoint ? "SuperPoint" : "PLNet") << std::endl;
+
+  if(_use_superpoint){
     SuperPointConfig superpoint_config;
     superpoint_config.max_keypoints = plnet_config.max_keypoints;
     superpoint_config.keypoint_threshold = plnet_config.keypoint_threshold;
@@ -26,16 +41,32 @@ FeatureDetector::FeatureDetector(const PLNetConfig& plnet_config) : _plnet_confi
     }
   }
 
-  _plnet = std::shared_ptr<PLNet>(new PLNet(_plnet_config));
-  if (!_plnet->build()){
-    std::cout << "Error in FeatureDetector building" << std::endl;
-    // exit(0);
+#if AIRSLAM_PLNET_SUPPORTED
+  if(_use_plnet){
+    _plnet = std::shared_ptr<PLNet>(new PLNet(_plnet_config));
+    if (!_plnet->build()){
+      std::cout << "Error in PLNet building" << std::endl;
+      exit(1);
+    }
   }
+#endif
+}
+
+bool FeatureDetector::DetectKeyframeFeatures(cv::Mat& image, Eigen::Matrix<float, 259, Eigen::Dynamic> &features,
+    std::vector<Eigen::Vector4d>& lines, Eigen::Matrix<float, 259, Eigen::Dynamic>& junctions, bool junction_detection){
+  lines.clear();
+  junctions.resize(259, 0);
+#if AIRSLAM_PLNET_SUPPORTED
+  if(_use_plnet){
+    return _plnet->infer(image, features, lines, junctions, junction_detection);
+  }
+#endif
+  return _superpoint->infer(image, features);
 }
 
 bool FeatureDetector::Detect(cv::Mat& image, Eigen::Matrix<float, 259, Eigen::Dynamic> &features){
   bool good_infer = false;
-  if(_plnet_config.use_superpoint){
+  if(_use_superpoint){
     good_infer = _superpoint->infer(image, features);
   }else{
     std::vector<Eigen::Vector4d> lines;
@@ -52,7 +83,7 @@ bool FeatureDetector::Detect(cv::Mat& image, Eigen::Matrix<float, 259, Eigen::Dy
 bool FeatureDetector::Detect(cv::Mat& image, Eigen::Matrix<float, 259, Eigen::Dynamic> &features, 
     std::vector<Eigen::Vector4d>& lines){
   Eigen::Matrix<float, 259, Eigen::Dynamic> junctions;
-  bool good_infer = _plnet->infer(image, features, lines, junctions);
+  bool good_infer = DetectKeyframeFeatures(image, features, lines, junctions, false);
   if(!good_infer){
     std::cout << "Failed when extracting point features !" << std::endl;
   }
@@ -61,7 +92,7 @@ bool FeatureDetector::Detect(cv::Mat& image, Eigen::Matrix<float, 259, Eigen::Dy
 
 bool FeatureDetector::Detect(cv::Mat& image, Eigen::Matrix<float, 259, Eigen::Dynamic> &features, 
     std::vector<Eigen::Vector4d>& lines, Eigen::Matrix<float, 259, Eigen::Dynamic>& junctions){
-  bool good_infer = _plnet->infer(image, features, lines, junctions, true);
+  bool good_infer = DetectKeyframeFeatures(image, features, lines, junctions, true);
   if(!good_infer){
     std::cout << "Failed when extracting point features !" << std::endl;
   }

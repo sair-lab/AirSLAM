@@ -348,7 +348,8 @@ void MapRefiner::RelativatePoseEstimation(FramePtr frame, DBoW2::WordIdToFeature
     double s = el.head<2>().norm();
     double er = p2_.transpose() * el;
     er = er / s;
-    return er < 10;
+    // er is a signed point-to-line distance: points on either side of the epipolar line must be checked
+    return std::abs(er) < 10;
   };
 
   std::function<bool(const int&, const MappointPtr)> check_reprojection_error = [&](const int& idx, const MappointPtr mpt){
@@ -359,15 +360,16 @@ void MapRefiner::RelativatePoseEstimation(FramePtr frame, DBoW2::WordIdToFeature
     Eigen::Vector3d pw = mpt->GetPosition();
     Eigen::Vector3d pc = Rwq.transpose() * (pw - twq);
     Eigen::Vector3d p_2d;
-    _camera->StereoProject(p_2d, pc);
+    // false: the point is behind the camera or projects outside the image
+    if(!_camera->StereoProject(p_2d, pc)) return false;
 
     Eigen::Vector3d diff = p_on_query_frame - p_2d;
-    if(p_on_query_frame(2) > 0){
+    if(p_on_query_frame(2) > 0){ // stereo keypoint (u, v, u_right): 3-dof residual
       double chi2 = diff.transpose() * diff;
-      return (chi2 < _configs.map_optimization_config.mono_point);
-    }else{
-      double chi2 = diff.head<2>().transpose() * diff.head<2>();
       return (chi2 < _configs.map_optimization_config.stereo_point);
+    }else{                       // mono keypoint: 2-dof residual
+      double chi2 = diff.head<2>().transpose() * diff.head<2>();
+      return (chi2 < _configs.map_optimization_config.mono_point);
     }
   };
 
@@ -389,6 +391,7 @@ void MapRefiner::RelativatePoseEstimation(FramePtr frame, DBoW2::WordIdToFeature
         if(!f->GetDescriptor(macth_candidate_idx, candidate_descriptor)) continue;
         float distance = DescriptorDistance(query_descriptor, candidate_descriptor);
         if(distance < best_distance){
+          best_distance = distance;
           best_match_frame = f;
           best_match_idx = macth_candidate_idx;
         }
@@ -474,10 +477,12 @@ void MapRefiner::PoseGraphRefinement(){
   std::map<int, FramePtr>::iterator it_next_frame = it_frame;
   it_next_frame++;
   std::map<int, FramePtr>::iterator it_frame_end = _map->_keyframes.end();
+  // fix the first keyframe of the map (its id is not 0 when earlier keyframes were deleted, e.g. at IMU init)
+  const int first_frame_id = it_frame->first;
   for(;it_next_frame != it_frame_end; it_frame++, it_next_frame++){
     const int frame_id = it_frame->first;
     FramePtr frame = it_frame->second;
-    bool fix_this_frame = (frame_id == 0);
+    bool fix_this_frame = (frame_id == first_frame_id);
     AddFrameVertex(frame, poses, 0, fix_this_frame);
 
     Eigen::Matrix4d Twc1 = frame->GetPose();
@@ -692,10 +697,17 @@ void MapRefiner::MergeMappointGroup(const std::set<int>& mappoint_group){
     for(const auto& kv : obversers){
       int frame_id = kv.first;
       int kpt_id = kv.second;
+      auto it_kf = _map->_keyframes.find(frame_id);
+      if(it_kf == _map->_keyframes.end() || !it_kf->second) continue;
+      FramePtr kf = it_kf->second;
       if(obversers_of_best_mpt.find(frame_id) == obversers_of_best_mpt.end()){
         best_mpt->AddObverser(frame_id, kpt_id);
-        _map->_keyframes[frame_id]->InsertMappoint(kpt_id, best_mpt);
-        _map->_keyframes[frame_id]->SetTrackId(kpt_id, best_mpt_id);
+        kf->InsertMappoint(kpt_id, best_mpt);
+        kf->SetTrackId(kpt_id, best_mpt_id);
+      }else if(kf->GetMappoint(kpt_id) == mpt){
+        // the keyframe already observes best_mpt with another keypoint: clear this slot, otherwise it keeps pointing
+        // to mpt, which is removed below
+        kf->RemoveMappoint(kpt_id);
       }
     }
   }

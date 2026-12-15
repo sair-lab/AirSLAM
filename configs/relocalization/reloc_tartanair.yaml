@@ -2,6 +2,7 @@ min_inlier_num: 10
 pose_refinement: 0 # if 1, the localization will be more stable but slower. 
 
 plnet:
+  use_plnet: -1        # keyframes: 1 PLNet (points + lines), 0 SuperPoint (points only), -1 PLNet if TensorRT >= 8.6
   use_superpoint: 0
   max_keypoints: 400
   keypoint_threshold: 0.004

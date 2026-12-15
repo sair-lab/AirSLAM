@@ -60,7 +60,8 @@ int PointMatcher::MatchingPoints(const Eigen::Matrix<float, 259, Eigen::Dynamic>
   NormalizeKeypoints(features1, normalized_features1, _config.image_width, _config.image_height, scale);
 
   matches.clear();
-  std::vector<cv::Point> points0, points1;
+  // sub-pixel keypoints: cv::Point (int) would truncate them before the fundamental-matrix RANSAC
+  std::vector<cv::Point> points0, points1;  // kept as upstream (int)
   if(_config.matcher == 0){ // lightglue
     Eigen::Matrix<int, Eigen::Dynamic, 2> matches_index;
     Eigen::Matrix<float, Eigen::Dynamic, 1> matches_score;
@@ -95,6 +96,8 @@ int PointMatcher::MatchingPoints(const Eigen::Matrix<float, 259, Eigen::Dynamic>
   if(outlier_rejection && matches.size() > 8){
     std::vector<uchar> inliers;
     cv::findFundamentalMat(points0, points1, cv::FM_RANSAC, 20, 0.99, inliers);
+    // RANSAC failure (degenerate configuration) leaves the mask empty: keep the matches instead of reading past it
+    if(inliers.size() != matches.size()) return matches.size();
     int j = 0;
     for(int i = 0; i < matches.size(); i++){
       if(inliers[i]){

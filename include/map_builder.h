@@ -79,6 +79,8 @@ public:
   void PublishFrame(FramePtr frame, cv::Mat& image, FrameType frame_type, std::vector<cv::DMatch>& matches);
   void SaveTrajectory();
   void SaveTrajectory(std::string file_path);
+  // per-stage timing summary (stage_times.h) of everything run so far
+  void SaveStageTimes(const std::string& file_path);
   void SaveMap(const std::string& map_root);
 
   void Stop();

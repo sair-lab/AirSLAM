@@ -66,6 +66,7 @@ int main(int argc, char **argv) {
 
   std::string trajectory_path = ConcatenateFolderAndFileName(configs.saving_dir, "trajectory_v0.txt");
   map_builder.SaveTrajectory(trajectory_path);
+  map_builder.SaveStageTimes(ConcatenateFolderAndFileName(configs.saving_dir, "stage_times.txt"));
   map_builder.SaveMap(configs.saving_dir);
   ros::shutdown();
 
