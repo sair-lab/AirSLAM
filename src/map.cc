@@ -578,7 +578,7 @@ void Map::LocalMapOptimization(FramePtr new_frame){
   camera_list.emplace_back(_camera);
 
   // select frames to optimize
-  const size_t MaxFrameNumber = 5;
+  const size_t MaxFrameNumber = _backend_optimization_config.window;
   size_t fixed_frame_num = 0;
   std::vector<FramePtr> neighbor_frames;
   size_t frame_num = std::min(MaxFrameNumber, _keyframes.size());
@@ -587,6 +587,8 @@ void Map::LocalMapOptimization(FramePtr new_frame){
 
   while(neighbor_frames.size() < frame_num){
     last_frame = last_frame->PreviousFrame();
+    // keyframes before the IMU initialization were deleted and are not in the gravity-aligned world frame
+    if(!last_frame || _keyframes.count(last_frame->GetFrameId()) == 0) break;
     neighbor_frames.push_back(last_frame);
   }
 
@@ -1227,6 +1229,8 @@ bool Map::InitializeIMU(FramePtr frame){
   // Set first frame fixed and reset its preinteration
   imu_init_frame->SetPoseFixed(true);
   imu_init_frame->GetIMUPreinteration()->Reset();
+  // Reset() also clears the bias; this keyframe is the fixed one of a local map optimization window that reaches it
+  imu_init_frame->SetBias(bias.gyr_bias, bias.acc_bias, false);
 
   SetRwg(Eigen::Matrix3d::Identity());
   SetIMUInit(true);

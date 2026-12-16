@@ -74,6 +74,12 @@ Camera::Camera(const std::string& camera_file){
           image_size, CV_32F, _mapr1, _mapr2);
     }
 
+    // The images are rectified (x_rect = R0 * x_cam0), so the body extrinsic has to include the rectification rotation
+    Eigen::Matrix3d R0_eigen;
+    cv::cv2eigen(R0, R0_eigen);
+    _Tbc.block<3, 3>(0, 0) = Tbc0.block<3, 3>(0, 0) * R0_eigen.transpose();
+    _Tcb = _Tbc.inverse();
+
     _bf = std::abs(P1.at<double>(0, 3));
     _max_x_diff = _bf / _depth_lower_thr;
     _min_x_diff = _bf / _depth_upper_thr;

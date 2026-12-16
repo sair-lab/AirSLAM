@@ -20,6 +20,7 @@ keyframe:
   min_init_stereo_feature: 90
   lost_handling: 1        # lost frames get a motion-model pose (IMU or constant velocity)
   lost_motion_prior: 1    # weak relative-pose prior for keyframes inserted while lost
+  weak_retry: 1           # weakly tracked frames: optimize again with the point thresholds of the backend
   lost_num_match: 10
   min_num_match: 10
   max_num_match: 80
@@ -39,6 +40,7 @@ optimization:
     mono_line: 25
     stereo_line: 37
     rate: 0.5
+    window: 10     # keyframes of the local map optimization
 
 ros_publisher:
   feature: 1

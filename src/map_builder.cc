@@ -433,9 +433,47 @@ int MapBuilder::FramePoseOptimization(FramePtr frame0, FramePtr frame1, std::vec
     }
   }
 
+  const MapOfPoses initial_poses = poses;
+  const MapOfVelocity initial_velocities = velocities;
+  const MapOfBias initial_biases = biases;
   int num_inliers = FrameOptimization(poses, points, lines, velocities, biases, camera_list, 
     mono_point_constraints, stereo_point_constraints, mono_line_constraints, stereo_line_constraints,
     imu_constraints, Rwg, _configs.tracking_optimization_config);
+
+  // weak tracking (keyframe.weak_retry): in fast motion (blur, young map points) the tight tracking thresholds reject
+  // good points. Solve again from the same initial guess with the point thresholds of the backend, keep the solution
+  // with more inliers
+  if(_configs.keyframe_config.weak_retry && num_inliers <= _configs.keyframe_config.min_num_match){
+    OptimizationConfig retry_config = _configs.tracking_optimization_config;
+    retry_config.mono_point = std::max(retry_config.mono_point, _configs.backend_optimization_config.mono_point);
+    retry_config.stereo_point = std::max(retry_config.stereo_point, _configs.backend_optimization_config.stereo_point);
+    MapOfPoses retry_poses = initial_poses;
+    MapOfVelocity retry_velocities = initial_velocities;
+    MapOfBias retry_biases = initial_biases;
+    std::vector<bool> mono_inliers, stereo_inliers;
+    for(auto& c : mono_point_constraints){
+      mono_inliers.push_back(c->inlier);
+      c->inlier = true;
+    }
+    for(auto& c : stereo_point_constraints){
+      stereo_inliers.push_back(c->inlier);
+      c->inlier = true;
+    }
+    const int num_retry_inliers = FrameOptimization(retry_poses, points, lines, retry_velocities, retry_biases, camera_list,
+      mono_point_constraints, stereo_point_constraints, mono_line_constraints, stereo_line_constraints,
+      imu_constraints, Rwg, retry_config);
+
+    if(num_retry_inliers > _configs.keyframe_config.lost_num_match && num_retry_inliers > num_inliers){
+      GlobalStageTimes().Count(num_inliers <= _configs.keyframe_config.lost_num_match ? "retry_rescued" : "retry_used");
+      poses = retry_poses;
+      velocities = retry_velocities;
+      biases = retry_biases;
+      num_inliers = num_retry_inliers;
+    }else{
+      for(size_t i = 0; i < mono_inliers.size(); i++) mono_point_constraints[i]->inlier = mono_inliers[i];
+      for(size_t i = 0; i < stereo_inliers.size(); i++) stereo_point_constraints[i]->inlier = stereo_inliers[i];
+    }
+  }
 
   frame1->SetPoseSource(PoseSource::Visual);
   if(num_inliers <= _configs.keyframe_config.lost_num_match){

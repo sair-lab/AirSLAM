@@ -1,6 +1,7 @@
 #ifndef READ_CONFIGS_H_
 #define READ_CONFIGS_H_
 
+#include <algorithm>
 #include <iostream>
 #include <yaml-cpp/yaml.h>
 
@@ -147,6 +148,7 @@ struct KeyframeConfig {
     tracking_parallax_rate = keyframe_node["tracking_parallax_rate"].as<double>();
     lost_handling = keyframe_node["lost_handling"] ? keyframe_node["lost_handling"].as<int>() : 1;
     lost_motion_prior = keyframe_node["lost_motion_prior"] ? keyframe_node["lost_motion_prior"].as<int>() : 1;
+    weak_retry = keyframe_node["weak_retry"] ? keyframe_node["weak_retry"].as<int>() : 1;
   }
 
   int min_init_stereo_feature;
@@ -161,6 +163,8 @@ struct KeyframeConfig {
   // 1 (needs lost_handling): a keyframe inserted while lost, with a constant-velocity / stationary pose, gets a weak
   // relative-pose prior to its previous keyframe in the local BA (sigma 0.1 m and 2 deg per second of gap)
   int lost_motion_prior;
+  // 1: a frame with at most min_num_match pose inliers is optimized again with the point thresholds of the backend
+  int weak_retry;
 };
 
 struct OptimizationConfig{
@@ -171,6 +175,7 @@ struct OptimizationConfig{
     mono_line = optimization_node["mono_line"].as<double>();
     stereo_line = optimization_node["stereo_line"].as<double>();
     rate = optimization_node["rate"].as<double>();    
+    if(optimization_node["window"]) window = std::max(optimization_node["window"].as<int>(), 2);
   }
 
   double mono_point;
@@ -178,6 +183,7 @@ struct OptimizationConfig{
   double mono_line;
   double stereo_line;
   double rate;
+  int window = 10;   // keyframes of the local map optimization (backend only), the oldest one is fixed
 };
 
 struct RosPublisherConfig{
