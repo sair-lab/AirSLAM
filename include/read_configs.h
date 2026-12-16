@@ -176,6 +176,8 @@ struct OptimizationConfig{
     stereo_line = optimization_node["stereo_line"].as<double>();
     rate = optimization_node["rate"].as<double>();    
     if(optimization_node["window"]) window = std::max(optimization_node["window"].as<int>(), 2);
+    if(optimization_node["marginalization"]) marginalization = optimization_node["marginalization"].as<int>();
+    if(optimization_node["imu_refine"]) imu_refine = optimization_node["imu_refine"].as<int>();
   }
 
   double mono_point;
@@ -183,7 +185,14 @@ struct OptimizationConfig{
   double mono_line;
   double stereo_line;
   double rate;
-  int window = 10;   // keyframes of the local map optimization (backend only), the oldest one is fixed
+  // backend only:
+  int window = 10;   // keyframes of the local map optimization
+  // With IMU. 1: the oldest keyframe of the window is free and has a prior from the keyframes that left the window;
+  // 0: it is fixed
+  int marginalization = 1;
+  // With IMU. 1: gravity direction, biases and velocities are estimated again 5 s and 15 s after the initialization;
+  // 2: followed by an optimization of all keyframes (blocks the tracking thread for up to about 0.7 s); 0: off
+  int imu_refine = 1;
 };
 
 struct RosPublisherConfig{

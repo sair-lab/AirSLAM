@@ -43,7 +43,12 @@ public:
   bool TriangulateMappoint(MappointPtr mappoint);
   bool TriangulateMaplineByMappoints(MaplinePtr mapline);
   bool UpdateMappointDescriptor(MappointPtr mappoint);
-  void LocalMapOptimization(FramePtr new_frame);
+  // window: number of keyframes, 0: the value of the config
+  void LocalMapOptimization(FramePtr new_frame, size_t window = 0);
+  // information of one pose of the local map optimization from its point observations, with the points marginalized and
+  // the other poses given (body-frame right perturbation: rotation, translation)
+  Eigen::Matrix<double, 6, 6> PoseInformation(int frame_id, const MapOfPoses& poses, const MapOfPoints3d& points,
+      const VectorOfMonoPointConstraints& mono_point_constraints, const VectorOfStereoPointConstraints& stereo_point_constraints);
   std::pair<FramePtr, FramePtr> MakeFramePair(FramePtr frame0, FramePtr frame1);
   void RemoveOutliers(const std::vector<std::pair<FramePtr, MappointPtr>>& outliers);
   void RemoveLineOutliers(const std::vector<std::pair<FramePtr, MaplinePtr>>& line_outliers);
@@ -55,6 +60,11 @@ public:
   void SaveKeyframeTrajectory(std::string save_root);
 
   bool InitializeIMU(FramePtr frame);
+  // gravity direction, biases and velocities from all keyframes since the initialization, the map is rotated to the
+  // new gravity direction
+  bool RefineIMU(FramePtr frame, double gyr_prior_info, double acc_prior_info);
+  // number of changes of the world frame (gravity alignment) so far
+  int WorldFrameId() const { return _world_frame_id; }
   void SetRwg(const Eigen::Matrix3d& Rwg);
   Eigen::Matrix3d GetRwg();
   void SetIMUInit(bool imu_init);
@@ -119,6 +129,11 @@ private:
 
 private:
   OptimizationConfig _backend_optimization_config;
+
+  StatePriorPtr _state_prior;       // of the oldest keyframe in the next local map optimization
+  double _imu_init_time = -1;
+  int _imu_refine_count = 0;
+  int _world_frame_id = 0;
   CameraPtr _camera;
   std::map<int, MappointPtr> _mappoints;
   std::map<int, MaplinePtr> _maplines;

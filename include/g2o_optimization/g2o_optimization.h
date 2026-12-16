@@ -20,7 +20,7 @@ void LocalmapOptimization(MapOfPoses& poses, MapOfPoints3d& points, MapOfLine3d&
     VectorOfMonoPointConstraints& mono_point_constraints, VectorOfStereoPointConstraints& stereo_point_constraints, 
     VectorOfMonoLineConstraints& mono_line_constraints, VectorOfStereoLineConstraints& stereo_line_constraints,
     VectorOfIMUConstraints& imu_constraints, const Eigen::Matrix3d& Rwg, const OptimizationConfig& cfg,
-    const VectorOfRelativePoseConstraints* relative_pose_constraints = nullptr);
+    const VectorOfRelativePoseConstraints* relative_pose_constraints = nullptr, const StatePrior* state_prior = nullptr);
 
 int FrameOptimization(MapOfPoses& poses, MapOfPoints3d& points, MapOfLine3d& lines,
     MapOfVelocity& velocities, MapOfBias& biases, std::vector<CameraPtr>& camera_list, 
@@ -29,7 +29,7 @@ int FrameOptimization(MapOfPoses& poses, MapOfPoints3d& points, MapOfLine3d& lin
     VectorOfIMUConstraints& imu_constraints, Eigen::Matrix3d& Rwg, const OptimizationConfig& cfg);
 
 bool IMUInitialization(MapOfPoses& poses, MapOfVelocity& velocities, Bias& bias, std::vector<CameraPtr>& camera_list,
-    VectorOfIMUConstraints& imu_constraints, Eigen::Matrix3d& Rwg);
+    VectorOfIMUConstraints& imu_constraints, Eigen::Matrix3d& Rwg, double gyr_prior_info = 1e2, double acc_prior_info = 1e5);
 
 int SolvePnPWithCV(FramePtr frame, std::vector<MappointPtr>& mappoints, Eigen::Matrix4d& pose, std::vector<int>& inliers);
 

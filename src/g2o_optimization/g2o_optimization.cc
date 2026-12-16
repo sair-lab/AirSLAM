@@ -23,6 +23,7 @@
 #include "g2o_optimization/edge_project_point.h"
 #include "g2o_optimization/edge_project_line.h"
 #include "g2o_optimization/edge_relative_pose.h"
+#include "g2o_optimization/state_prior.h"
 
 void AddFrameVertex(FramePtr frame, MapOfPoses& poses, int id_camera, bool fix_this_frame){
   int frame_id = frame->GetFrameId();
@@ -81,7 +82,7 @@ void LocalmapOptimization(MapOfPoses& poses, MapOfPoints3d& points, MapOfLine3d&
     VectorOfMonoPointConstraints& mono_point_constraints, VectorOfStereoPointConstraints& stereo_point_constraints, 
     VectorOfMonoLineConstraints& mono_line_constraints, VectorOfStereoLineConstraints& stereo_line_constraints,
     VectorOfIMUConstraints& imu_constraints, const Eigen::Matrix3d& Rwg, const OptimizationConfig& cfg,
-    const VectorOfRelativePoseConstraints* relative_pose_constraints){
+    const VectorOfRelativePoseConstraints* relative_pose_constraints, const StatePrior* state_prior){
 
   // std::cout << "---------LocalmapOptimization----------" << std::endl;
   // std::cout << "poses.size = " << poses.size() << std::endl;
@@ -315,7 +316,9 @@ void LocalmapOptimization(MapOfPoses& poses, MapOfPoints3d& points, MapOfLine3d&
     e_imu->setVertex(5, dynamic_cast<g2o::OptimizableGraph::Vertex *>(vv2));
     e_imu->setVertex(6, dynamic_cast<g2o::OptimizableGraph::Vertex *>(vG));
 
-    if(poses[ipc->id_pose1].fixed || poses[ipc->id_pose2].fixed || false){
+    // the state at the edge of the window is only trusted if it has a marginalization prior
+    const bool has_prior = state_prior && ipc->id_pose1 == state_prior->frame_id;
+    if((poses[ipc->id_pose1].fixed || poses[ipc->id_pose2].fixed) && !has_prior){
       g2o::RobustKernelHuber *rki = new g2o::RobustKernelHuber;
       e_imu->setRobustKernel(rki);
       e_imu->setInformation(e_imu->information() * 1e-2);
@@ -342,6 +345,23 @@ void LocalmapOptimization(MapOfPoses& poses, MapOfPoints3d& points, MapOfLine3d&
     optimizer.addEdge(e_acc);
     gyr_edges.push_back(e_gyr);
     acc_edges.push_back(e_acc);
+  }
+
+  // marginalization prior of the oldest keyframe
+  if(state_prior){
+    const int id = state_prior->frame_id;
+    g2o::OptimizableGraph::Vertex* vp = dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(id));
+    g2o::OptimizableGraph::Vertex* vv = dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(max_line_id + id));
+    g2o::OptimizableGraph::Vertex* vg = dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(max_velocity_id + id * 2));
+    g2o::OptimizableGraph::Vertex* va = dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(max_velocity_id + id * 2 + 1));
+    if(velocities.count(id) && biases.count(id) && vp && vv && vg && va){
+      EdgeStatePrior* e = new EdgeStatePrior(*state_prior);
+      e->setVertex(0, vp);
+      e->setVertex(1, vv);
+      e->setVertex(2, vg);
+      e->setVertex(3, va);
+      optimizer.addEdge(e);
+    }
   }
 
   // relative pose priors (weak motion priors of keyframes inserted while lost)
@@ -915,7 +935,7 @@ int FrameOptimization(MapOfPoses& poses, MapOfPoints3d& points, MapOfLine3d& lin
 }
 
 bool IMUInitialization(MapOfPoses& poses, MapOfVelocity& velocities, Bias& bias, std::vector<CameraPtr>& camera_list,
-    VectorOfIMUConstraints& imu_constraints, Eigen::Matrix3d& Rwg){
+    VectorOfIMUConstraints& imu_constraints, Eigen::Matrix3d& Rwg, double gyr_prior_info, double acc_prior_info){
   // 1. optimizer
   g2o::SparseOptimizer optimizer;
   auto linear_solver = g2o::make_unique<g2o::LinearSolverEigen<g2o::BlockSolverX::PoseMatrixType>>();
@@ -997,10 +1017,10 @@ bool IMUInitialization(MapOfPoses& poses, MapOfVelocity& velocities, Bias& bias,
   EdgeAcc* e_acc_prior = new EdgeAcc();
   e_gyr_prior->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex *>(pvg));
   e_gyr_prior->setVertex(1, dynamic_cast<g2o::OptimizableGraph::Vertex *>(vg));
-  e_gyr_prior->setInformation(1e2 * Eigen::Matrix3d::Identity());
+  e_gyr_prior->setInformation(gyr_prior_info * Eigen::Matrix3d::Identity());
   e_acc_prior->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex *>(va));
   e_acc_prior->setVertex(1, dynamic_cast<g2o::OptimizableGraph::Vertex *>(pva));
-  e_acc_prior->setInformation(1e5 * Eigen::Matrix3d::Identity());
+  e_acc_prior->setInformation(acc_prior_info * Eigen::Matrix3d::Identity());
   optimizer.addEdge(e_gyr_prior);
   optimizer.addEdge(e_acc_prior);
 

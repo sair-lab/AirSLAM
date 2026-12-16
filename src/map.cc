@@ -17,6 +17,7 @@
 #include "line_processor.h"
 #include "frame.h"
 #include "g2o_optimization/g2o_optimization.h"
+#include "g2o_optimization/state_prior.h"
 #include "g2o_optimization/types.h"
 #include "timer.h"
 
@@ -118,7 +119,16 @@ void Map::InsertKeyframe(FramePtr frame){
     }
     if(!IMUInit() && _camera->UseIMU()){
       ScopedStage stage("mapping.imu_initialization");
-      InitializeIMU(frame);
+      if(InitializeIMU(frame)) _imu_init_time = frame->GetTimestamp();
+    }else if(IMUInit() && _camera->UseIMU() && _backend_optimization_config.imu_refine > 0 && _imu_refine_count < 2){
+      const bool first = _imu_refine_count == 0;
+      if(frame->GetTimestamp() - _imu_init_time > (first ? 5.0 : 15.0)){
+        _imu_refine_count++;
+        ScopedStage stage("mapping.imu_refinement");
+        if(RefineIMU(frame, first ? 1.0 : 0.0, first ? 1e5 : 0.0) && _backend_optimization_config.imu_refine == 2){
+          LocalMapOptimization(frame, _keyframes.size());
+        }
+      }
     }
   }
 
@@ -558,7 +568,63 @@ bool Map::UpdateMappointDescriptor(MappointPtr mappoint){
   return true;
 }
 
-void Map::LocalMapOptimization(FramePtr new_frame){
+Eigen::Matrix<double, 6, 6> Map::PoseInformation(int frame_id, const MapOfPoses& poses, const MapOfPoints3d& points,
+    const VectorOfMonoPointConstraints& mono_point_constraints, const VectorOfStereoPointConstraints& stereo_point_constraints){
+  std::map<int, Eigen::Matrix3d> Hxx;                  // points
+  std::map<int, Eigen::Matrix<double, 6, 3>> Hpx;      // pose - point
+  std::map<int, Eigen::Matrix<double, 6, 6>> Hpp;      // pose, per point
+  const Eigen::Matrix4d Tcb = _camera->BodyToCamera();
+  const Eigen::Matrix3d Rcb = Tcb.block<3, 3>(0, 0);
+  const Eigen::Vector3d tcb = Tcb.block<3, 1>(0, 3);
+  const double fx = _camera->Fx(), fy = _camera->Fy(), bf = _camera->BF();
+
+  auto add_observation = [&](int id_pose, int id_point, bool stereo){
+    auto pose_it = poses.find(id_pose);
+    auto point_it = points.find(id_point);
+    if(pose_it == poses.end() || point_it == points.end()) return;
+
+    const Eigen::Matrix3d Rcw = pose_it->second.R.transpose();
+    const Eigen::Vector3d pc = Rcw * (point_it->second.p - pose_it->second.p);
+    if(pc(2) < 0.05) return;
+
+    const double iz = 1.0 / pc(2);
+    Eigen::Matrix3d Jc = Eigen::Matrix3d::Zero();      // left u, v, right u
+    Jc.row(0) << fx * iz, 0, -fx * pc(0) * iz * iz;
+    Jc.row(1) << 0, fy * iz, -fy * pc(1) * iz * iz;
+    if(stereo) Jc.row(2) << fx * iz, 0, (bf - fx * pc(0)) * iz * iz;
+
+    const Eigen::Matrix3d Jx = Jc * Rcw;
+    if(!Hxx.count(id_point)) Hxx[id_point].setZero();
+    Hxx[id_point] += Jx.transpose() * Jx;
+    if(id_pose != frame_id) return;
+
+    const Eigen::Vector3d pb = Rcb.transpose() * (pc - tcb);
+    Eigen::Matrix3d pb_hat;
+    pb_hat << 0, -pb(2), pb(1), pb(2), 0, -pb(0), -pb(1), pb(0), 0;
+    Eigen::Matrix<double, 3, 6> Jp;
+    Jp.leftCols<3>() = Jc * Rcb * pb_hat;
+    Jp.rightCols<3>() = -Jc * Rcb;
+    Hpp[id_point] = Jp.transpose() * Jp;
+    Hpx[id_point] = Jp.transpose() * Jx;
+  };
+
+  for(auto& constraint : mono_point_constraints){
+    if(constraint->inlier) add_observation(constraint->id_pose, constraint->id_point, false);
+  }
+  for(auto& constraint : stereo_point_constraints){
+    if(constraint->inlier) add_observation(constraint->id_pose, constraint->id_point, true);
+  }
+
+  Eigen::Matrix<double, 6, 6> H = Eigen::Matrix<double, 6, 6>::Zero();
+  for(auto& kv : Hpp){
+    const Eigen::Matrix3d& H_point = Hxx[kv.first];
+    if(H_point.determinant() < 1e-6) continue;
+    H += kv.second - Hpx[kv.first] * H_point.inverse() * Hpx[kv.first].transpose();
+  }
+  return H;
+}
+
+void Map::LocalMapOptimization(FramePtr new_frame, size_t window){
   int new_frame_id = new_frame->GetFrameId();  
 
   MapOfPoses poses;
@@ -578,7 +644,7 @@ void Map::LocalMapOptimization(FramePtr new_frame){
   camera_list.emplace_back(_camera);
 
   // select frames to optimize
-  const size_t MaxFrameNumber = _backend_optimization_config.window;
+  const size_t MaxFrameNumber = window > 0 ? window : _backend_optimization_config.window;
   size_t fixed_frame_num = 0;
   std::vector<FramePtr> neighbor_frames;
   size_t frame_num = std::min(MaxFrameNumber, _keyframes.size());
@@ -592,6 +658,10 @@ void Map::LocalMapOptimization(FramePtr new_frame){
     neighbor_frames.push_back(last_frame);
   }
 
+  const bool marginalize = _backend_optimization_config.marginalization > 0 && window == 0 && IMUInit();
+  const StatePriorPtr state_prior = (marginalize && _state_prior && _state_prior->frame_id == neighbor_frames.back()->GetFrameId()) ?
+      _state_prior : nullptr;
+
   // convert frame to vertex
   for(size_t i = 0; i < neighbor_frames.size(); ++i){
     FramePtr frame = neighbor_frames[i];
@@ -600,6 +670,11 @@ void Map::LocalMapOptimization(FramePtr new_frame){
 
     if(IMUInit()){
       AddFrameVertex(frame, poses, 0, velocities, biases, imu_constraints, fix_this_frame, !fix_this_frame, fix_this_frame);
+      if(state_prior && frame->GetFrameId() == state_prior->frame_id){
+        poses[state_prior->frame_id].fixed = false;
+        velocities[state_prior->frame_id].fixed = false;
+        biases[state_prior->frame_id].fixed = false;
+      }
     }else{
       AddFrameVertex(frame, poses, 0, fix_this_frame);
     }
@@ -786,7 +861,7 @@ void Map::LocalMapOptimization(FramePtr new_frame){
     ScopedStage stage("mapping.local_ba_solve");
     LocalmapOptimization(poses, points, lines, velocities, biases, camera_list, mono_point_constraints, 
         stereo_point_constraints, mono_line_constraints, stereo_line_constraints, imu_constraints, Rwg, _backend_optimization_config,
-        motion_priors.empty() ? nullptr : &motion_priors);
+        motion_priors.empty() ? nullptr : &motion_priors, state_prior.get());
   }
 
   // erase point outliers
@@ -853,6 +928,20 @@ void Map::LocalMapOptimization(FramePtr new_frame){
       _keyframes[frame_id]->UpdateBias(biases[frame_id].gyr_bias, biases[frame_id].acc_bias);
     }
 
+  }
+
+  // the oldest keyframe leaves the window with the next keyframe: prior of the second oldest one
+  if(marginalize){
+    StatePriorPtr next_prior;
+    if(neighbor_frames.size() == MaxFrameNumber && neighbor_frames.size() >= 3){
+      FramePtr oldest = neighbor_frames[neighbor_frames.size()-1];
+      FramePtr second = neighbor_frames[neighbor_frames.size()-2];
+      const Eigen::Matrix<double, 6, 6> H_image = PoseInformation(oldest->GetFrameId(), poses, points, 
+          mono_point_constraints, stereo_point_constraints);
+      next_prior = MarginalizeState(oldest, second, state_prior ? *state_prior : LooseStatePrior(oldest), state_prior != nullptr, H_image);
+      if(!next_prior) GlobalStageTimes().Count("marginalization_rejected");
+    }
+    _state_prior = next_prior;
   }
 
   for(auto& kv : points){
@@ -1234,12 +1323,86 @@ bool Map::InitializeIMU(FramePtr frame){
 
   SetRwg(Eigen::Matrix3d::Identity());
   SetIMUInit(true);
+  _world_frame_id++;
   // std::cout << "-------------------After rotating----------------------" << std::endl;
   // ValidateIMUInitialization(frame_list);
   Eigen::Vector3d gn;
   gn << 0, 0, -Camera::IMU_G_VALUE;
   ValidateError(frame_list, gn);
 
+  return true;
+}
+
+bool Map::RefineIMU(FramePtr frame, double gyr_prior_info, double acc_prior_info){
+  std::vector<FramePtr> frame_list;
+  for(FramePtr f = frame; f && _keyframes.count(f->GetFrameId()); f = f->PreviousFrame()){
+    frame_list.push_back(f);
+  }
+  if(frame_list.size() < 10) return false;
+
+  // the poses are fixed
+  MapOfPoses poses;
+  std::vector<CameraPtr> camera_list(1, _camera);
+  MapOfVelocity velocities;
+  Bias bias;
+  VectorOfIMUConstraints imu_constraints;
+  frame->GetBias(bias.gyr_bias, bias.acc_bias);
+  bias.fixed = false;
+  const Eigen::Vector3d old_gyr_bias = bias.gyr_bias, old_acc_bias = bias.acc_bias;
+  for(size_t i = 0; i < frame_list.size(); i++){
+    FramePtr f = frame_list[i];
+    AddFrameVertex(f, poses, 0, true);
+
+    Velocity velocity;
+    velocity.velocity = f->GetVelocity();
+    velocity.fixed = false;
+    velocities.insert(std::pair<int, Velocity>(f->GetFrameId(), velocity));
+
+    if(i + 1 < frame_list.size()){
+      IMUConstraintPtr imu_constraint = std::shared_ptr<ImuConstraint>(new ImuConstraint());
+      imu_constraint->id_pose1 = frame_list[i+1]->GetFrameId();
+      imu_constraint->id_pose2 = f->GetFrameId();
+      imu_constraint->id_camera1 = 0;
+      imu_constraint->id_camera2 = 0;
+      imu_constraint->preinteration = f->GetIMUPreinteration();
+      imu_constraints.emplace_back(imu_constraint);
+    }
+  }
+
+  Eigen::Matrix3d Rwg = Eigen::Matrix3d::Identity();
+  if(!IMUInitialization(poses, velocities, bias, camera_list, imu_constraints, Rwg, gyr_prior_info, acc_prior_info)) return false;
+
+  const double tilt = std::acos(std::min(1.0, Rwg(2, 2))) * 180.0 / M_PI;
+  const double gyr_bias_change = (bias.gyr_bias - old_gyr_bias).norm();
+  const double acc_bias_change = (bias.acc_bias - old_acc_bias).norm();
+  const bool accept = tilt < 5.0 && gyr_bias_change < 0.1 && acc_bias_change < 1.0;
+  std::cout << "IMU refinement " << (accept ? "accepted" : "rejected") << ", keyframes: " << frame_list.size() << ", gravity: " 
+      << tilt << " deg, gyr bias: " << gyr_bias_change << " rad/s, acc bias: " << acc_bias_change << " m/s^2" << std::endl;
+  if(!accept) return false;
+
+  for(FramePtr& f : frame_list){
+    f->SetBias(bias.gyr_bias, bias.acc_bias);
+    f->SetVelocaity(velocities[f->GetFrameId()].velocity);
+  }
+
+  // rotate the map
+  const Eigen::Matrix3d Rgw = Rwg.transpose();
+  Eigen::Matrix4d Tgw = Eigen::Matrix4d::Identity();
+  Tgw.block<3, 3>(0, 0) = Rgw;
+  for(auto& kv : _keyframes){
+    kv.second->SetIMUPose(Tgw * kv.second->IMUPose());
+    kv.second->SetVelocaity(Rgw * kv.second->GetVelocity());
+  }
+  for(auto& kv : _mappoints){
+    if(kv.second->IsValid()) kv.second->SetPosition(Rgw * kv.second->GetPosition());
+  }
+  const auto Tgw_line = g2o::internal::fromSE3Quat(g2o::SE3Quat(Rgw, Eigen::Vector3d::Zero()));
+  for(auto& kv : _maplines){
+    if(kv.second->IsValid()) kv.second->SetLine3D(Tgw_line * kv.second->GetLine3D());
+  }
+
+  _state_prior = nullptr;
+  _world_frame_id++;
   return true;
 }
 

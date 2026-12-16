@@ -615,7 +615,10 @@ void MapBuilder::InsertKeyframe(FramePtr frame){
   }
 
   // insert keyframe to map
+  const int world_frame_id = _map->WorldFrameId();
   _map->InsertKeyframe(frame); 
+  // the map was rotated to the gravity direction, the last normal frame was not: no constant velocity from it
+  if(_map->WorldFrameId() != world_frame_id) _cv_prev = nullptr;
 
   _track_id = _map->UpdateFrameTrackIds(_track_id);
   _line_track_id = _map->UpdateFrameLineTrackIds(_line_track_id);

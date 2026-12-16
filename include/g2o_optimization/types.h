@@ -259,4 +259,15 @@ struct RelativePoseConstraint{
 typedef std::shared_ptr<RelativePoseConstraint> RelativePoseConstraintPtr;
 typedef std::vector<RelativePoseConstraintPtr> VectorOfRelativePoseConstraints;
 
+// Gaussian prior of the state of one keyframe, from the keyframes marginalized before it. Error (15):
+// Log(R^T * Rwb), R^T * (twb - p), velocity - v, gyroscope bias - bg, accelerometer bias - ba
+struct StatePrior{
+  EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+  int frame_id = -1;
+  Eigen::Matrix3d R;
+  Eigen::Vector3d p, v, bg, ba;
+  Eigen::Matrix<double, 15, 15> info;
+};
+typedef std::shared_ptr<StatePrior> StatePriorPtr;
+
 #endif  // OPTIMIZATION_3D_TYPES_H_
