@@ -65,6 +65,30 @@ void SO3Log(const Eigen::Matrix3d& R, Eigen::Vector3d& v){
   }
 }
 
+Eigen::Matrix3d Hat(const Eigen::Vector3d& v){
+  Eigen::Matrix3d m;
+  Hat(m, v);
+  return m;
+}
+
+Eigen::Matrix3d RightJacobian(const Eigen::Vector3d& v){
+  const double theta2 = v.squaredNorm();
+  const double theta = std::sqrt(theta2);
+  const Eigen::Matrix3d m = Hat(v);
+  if(theta < IMU_EPS) return Eigen::Matrix3d::Identity() - 0.5 * m;
+  return Eigen::Matrix3d::Identity() - ((1.0 - std::cos(theta)) / theta2) * m
+      + ((theta - std::sin(theta)) / (theta2 * theta)) * m * m;
+}
+
+Eigen::Matrix3d InverseRightJacobian(const Eigen::Vector3d& v){
+  const double theta2 = v.squaredNorm();
+  const double theta = std::sqrt(theta2);
+  const Eigen::Matrix3d m = Hat(v);
+  if(theta < IMU_EPS) return Eigen::Matrix3d::Identity() + 0.5 * m;
+  return Eigen::Matrix3d::Identity() + 0.5 * m
+      + (1.0 / theta2 - (1.0 + std::cos(theta)) / (2.0 * theta * std::sin(theta))) * m * m;
+}
+
 Preinteration::Preinteration(){
   Initialize();
   start_time = -1;

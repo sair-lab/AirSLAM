@@ -21,7 +21,10 @@ class VertexLine3D : public g2o::BaseVertex<4, g2o::Line3D> {
   virtual void setToOriginImpl() { _estimate = g2o::Line3D(); }
 
   virtual void oplusImpl(const double* update_) {
-    Eigen::Map<const Eigen::Vector4d> update(update_);
+    Eigen::Vector4d update = Eigen::Map<const Eigen::Vector4d>(update_);
+    // the first three values are the vector part of a quaternion: above a norm of 1 the result would be NaN
+    const double norm = update.head<3>().norm();
+    if(norm > 0.5) update.head<3>() *= 0.5 / norm;
     _estimate.oplus(update);
   }
 

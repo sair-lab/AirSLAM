@@ -25,6 +25,7 @@ class EdgeIMU : public g2o::BaseMultiEdge<9, Vector9d> {
   virtual bool read(std::istream& is){return false;}
   virtual bool write(std::ostream& os) const{return false;}
   void computeError();
+  void linearizeOplus();
   void PrintError();
 
   Eigen::Vector3d g;
@@ -42,6 +43,7 @@ public:
   virtual bool write(std::ostream& os) const{return false;}
 
   void computeError();
+  void linearizeOplus();
 };
 
 class EdgeAcc : public g2o::BaseBinaryEdge<3, Eigen::Vector3d, VertexAccBias, VertexAccBias>
@@ -55,6 +57,7 @@ public:
   virtual bool write(std::ostream& os) const{return false;}
 
   void computeError();
+  void linearizeOplus();
 };
 
 #endif  // EDGE_IMU_H_

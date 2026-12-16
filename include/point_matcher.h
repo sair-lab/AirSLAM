@@ -15,7 +15,10 @@ public:
 
   int MatchingPoints(const Eigen::Matrix<float, 259, Eigen::Dynamic>& features0, 
       const Eigen::Matrix<float, 259, Eigen::Dynamic>& features1, 
-      std::vector<cv::DMatch>& matches,  bool outlier_rejection=false);
+      std::vector<cv::DMatch>& matches,  bool outlier_rejection=false, int session = 0);
+
+  // true: MatchingPoints with the sessions 0 and 1 can run at the same time in two threads
+  bool ParallelSessions() const { return _config.matcher == 0; }
 
 private:
   PointMatcherConfig _config;

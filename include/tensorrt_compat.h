@@ -116,6 +116,7 @@ inline void SetTensorAddresses(
 #endif
 }
 
+// asynchronous, on the given stream
 inline bool Execute(nvinfer1::IExecutionContext* context,
     const nvinfer1::ICudaEngine* engine, const std::vector<void*>& bindings, cudaStream_t stream = 0) {
 #if NV_TENSORRT_MAJOR >= 10
@@ -123,8 +124,7 @@ inline bool Execute(nvinfer1::IExecutionContext* context,
   return context->enqueueV3(stream);
 #else
   (void) engine;
-  (void) stream;
-  return context->executeV2(const_cast<void* const*>(bindings.data()));
+  return context->enqueueV2(const_cast<void* const*>(bindings.data()), stream, nullptr);
 #endif
 }
 

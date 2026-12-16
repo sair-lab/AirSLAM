@@ -966,7 +966,14 @@ void Map::LocalMapOptimization(FramePtr new_frame, size_t window){
   }
 
   if(!_camera->UseIMU() || IMUInit()){
-    this->Publish(new_frame->GetTimestamp());
+    ScopedStage stage("mapping.publish");
+    if(_published_world_frame_id != _world_frame_id){
+      // first message, or all points were rotated
+      this->Publish(new_frame->GetTimestamp());
+      _published_world_frame_id = _world_frame_id;
+    }else{
+      this->Publish(new_frame->GetTimestamp(), mappoints, maplines);
+    }
   }
 }
 
@@ -1480,6 +1487,20 @@ void Map::SetRosPublisher(RosPublisherPtr ros_publisher){
 }
 
 void Map::Publish(double time, bool clear_old_message){
+  std::vector<MappointPtr> mappoints;
+  mappoints.reserve(_mappoints.size());
+  for(auto& kv : _mappoints) mappoints.push_back(kv.second);
+  std::vector<MaplinePtr> maplines;
+  maplines.reserve(_maplines.size());
+  for(auto& kv : _maplines) maplines.push_back(kv.second);
+
+  if(clear_old_message){
+    _ros_publisher->Clear();
+  }
+  Publish(time, mappoints, maplines);
+}
+
+void Map::Publish(double time, const std::vector<MappointPtr>& mappoints, const std::vector<MaplinePtr>& maplines){
   KeyframeMessagePtr keyframe_message = std::shared_ptr<KeyframeMessage>(new KeyframeMessage);
   MapMessagePtr map_message = std::shared_ptr<MapMessage>(new MapMessage);
   MapLineMessagePtr mapline_message = std::shared_ptr<MapLineMessage>(new MapLineMessage);
@@ -1493,24 +1514,20 @@ void Map::Publish(double time, bool clear_old_message){
   }
 
   map_message->time = time;
-  for(auto& kv : _mappoints){
-    if(kv.second->IsValid()){
-      map_message->ids.push_back(kv.first);
-      map_message->points.push_back(kv.second->GetPosition());
+  for(const MappointPtr& mpt : mappoints){
+    if(mpt->IsValid()){
+      map_message->ids.push_back(mpt->GetId());
+      map_message->points.push_back(mpt->GetPosition());
     }
   }
 
   mapline_message->time = time;
-  for(auto& kv : _maplines){
-    if(kv.second->IsValid() && kv.second->EndpointsValid()){
-      const Vector6d& endpoints = kv.second->GetEndpoints();
-      mapline_message->ids.push_back(kv.first);
+  for(const MaplinePtr& mpl : maplines){
+    if(mpl->IsValid() && mpl->EndpointsValid()){
+      const Vector6d& endpoints = mpl->GetEndpoints();
+      mapline_message->ids.push_back(mpl->GetId());
       mapline_message->lines.emplace_back(endpoints); 
     }
-  }
-
-  if(clear_old_message){
-    _ros_publisher->Clear();
   }
 
   _ros_publisher->PublisheKeyframe(keyframe_message);

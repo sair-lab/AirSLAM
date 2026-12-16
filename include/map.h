@@ -73,7 +73,10 @@ public:
   void SaveMap(const std::string& map_root);
 
   void SetRosPublisher(RosPublisherPtr ros_publisher);
+  // whole map
   void Publish(double time, bool clear_old_message = false);
+  // all keyframes, but only these points and lines (the publisher keeps the other ones)
+  void Publish(double time, const std::vector<MappointPtr>& mappoints, const std::vector<MaplinePtr>& maplines);
 
 
   // for offline optimization
@@ -134,6 +137,7 @@ private:
   double _imu_init_time = -1;
   int _imu_refine_count = 0;
   int _world_frame_id = 0;
+  int _published_world_frame_id = -1;   // at the last message with the whole map
   CameraPtr _camera;
   std::map<int, MappointPtr> _mappoints;
   std::map<int, MaplinePtr> _maplines;

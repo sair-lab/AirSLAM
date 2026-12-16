@@ -42,6 +42,9 @@ void ComputerDeltaR(const Eigen::Vector3d& rv, Eigen::Matrix3d& delta_R, Eigen::
 Eigen::Vector3d VectorInterpolation(const Eigen::Vector3d& v0, const Eigen::Vector3d& v1, double t0, double t1, double t);
 void SO3Exp(const Eigen::Vector3d& v, Eigen::Matrix3d& R);
 void SO3Log(const Eigen::Matrix3d& R, Eigen::Vector3d& v);
+Eigen::Matrix3d Hat(const Eigen::Vector3d& v);
+Eigen::Matrix3d RightJacobian(const Eigen::Vector3d& v);         // Exp(v + dv) = Exp(v) * Exp(Jr(v) * dv)
+Eigen::Matrix3d InverseRightJacobian(const Eigen::Vector3d& v);  // Log(Exp(v) * Exp(dv)) = v + Jr^-1(v) * dv
 // void SE3Exp(const Vector6d& v, Eigen::Matrix3d& R, Eigen::Vector3d& t);
 
 class Preinteration{

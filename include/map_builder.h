@@ -6,6 +6,9 @@
 #include <opencv2/opencv.hpp>
 #include <Eigen/Core>
 
+#include <atomic>
+
+#include "blocking_queue.h"
 #include "super_glue.h"
 #include "read_configs.h"
 #include "imu.h"
@@ -92,19 +95,15 @@ public:
 
 private:
   // left feature extraction and tracking thread
-  std::mutex _buffer_mutex;
-  std::queue<InputDataPtr> _data_buffer;
+  BlockingQueue<InputDataPtr> _data_buffer;
   std::thread _feature_thread;
 
   // pose estimation thread
-  std::mutex _tracking_mutex;
-  std::queue<TrackingDataPtr> _tracking_data_buffer;
+  BlockingQueue<TrackingDataPtr> _tracking_data_buffer;
   std::thread _tracking_thread;
 
-  std::mutex _stop_mutex;
-  bool _shutdown;
-  bool _feature_thread_stop;
-  bool _tracking_trhead_stop;
+  std::atomic<bool> _feature_thread_stop;
+  std::atomic<bool> _tracking_trhead_stop;
 
   // tmp 
   bool _init;

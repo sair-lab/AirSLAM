@@ -26,6 +26,16 @@ void EdgeStatePrior::computeError(){
       static_cast<const VertexAccBias*>(_vertices[3])->estimate() - prior.ba;
 }
 
+void EdgeStatePrior::linearizeOplus(){
+  const VIPose& pose = static_cast<const VertexVIPose*>(_vertices[0])->estimate();
+  Eigen::Vector3d er;
+  SO3Log(prior.R.transpose() * pose.Rwb, er);
+  for(size_t i = 0; i < _jacobianOplus.size(); i++) _jacobianOplus[i].setZero();
+  _jacobianOplus[0].block<3, 3>(0, 0) = InverseRightJacobian(er);
+  _jacobianOplus[0].block<3, 3>(3, 3) = prior.R.transpose() * pose.Rwb;
+  for(int i = 1; i < 4; i++) _jacobianOplus[i].block<3, 3>(3 + 3 * i, 0).setIdentity();
+}
+
 namespace {
 
 // body pose, velocity and biases; the perturbation is ordered rotation, translation (both body frame), v, bg, ba

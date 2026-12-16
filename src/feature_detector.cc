@@ -1,3 +1,5 @@
+#include <future>
+
 #include <opencv2/opencv.hpp>
 
 #include "plnet.h"
@@ -59,33 +61,36 @@ FeatureDetector::FeatureDetector(const PLNetConfig& plnet_config) : _plnet_confi
 }
 
 bool FeatureDetector::DetectKeyframeFeatures(cv::Mat& image, Eigen::Matrix<float, 259, Eigen::Dynamic> &features,
-    std::vector<Eigen::Vector4d>& lines, Eigen::Matrix<float, 259, Eigen::Dynamic>& junctions, bool junction_detection){
+    std::vector<Eigen::Vector4d>& lines, Eigen::Matrix<float, 259, Eigen::Dynamic>* junctions, int session){
   lines.clear();
-  junctions.resize(259, 0);
+  if(junctions) junctions->resize(259, 0);
+  bool good_infer = false;
 #if AIRSLAM_PLNET_SUPPORTED
   if(_use_plnet && _points_from_superpoint){
     // lines and junctions from PLNet (512x512), keypoints from SuperPoint at the image size
-    Eigen::Matrix<float, 259, Eigen::Dynamic> plnet_points;
-    if(!_plnet->infer(image, plnet_points, lines, junctions, junction_detection)) return false;
-    return _superpoint->infer(image, features);
-  }
-  if(_use_plnet){
-    return _plnet->infer(image, features, lines, junctions, junction_detection);
-  }
+    std::future<bool> points = std::async(std::launch::async, [&]{ return _superpoint->infer(image, features, session); });
+    const bool good_lines = _plnet->infer(image, nullptr, lines, junctions, session);
+    good_infer = points.get() && good_lines;
+  }else if(_use_plnet){
+    good_infer = _plnet->infer(image, &features, lines, junctions, session);
+  }else
 #endif
-  return _superpoint->infer(image, features);
+  {
+    good_infer = _superpoint->infer(image, features, session);
+  }
+
+  if(!good_infer){
+    std::cout << "Failed when extracting point features !" << std::endl;
+  }
+  return good_infer;
 }
 
-bool FeatureDetector::Detect(cv::Mat& image, Eigen::Matrix<float, 259, Eigen::Dynamic> &features){
-  bool good_infer = false;
-  if(_use_superpoint){
-    good_infer = _superpoint->infer(image, features);
-  }else{
+bool FeatureDetector::Detect(cv::Mat& image, Eigen::Matrix<float, 259, Eigen::Dynamic> &features, int session){
+  if(!_use_superpoint){
     std::vector<Eigen::Vector4d> lines;
-    good_infer = Detect(image, features, lines);
+    return DetectKeyframeFeatures(image, features, lines, nullptr, session);
   }
-
-
+  const bool good_infer = _superpoint->infer(image, features, session);
   if(!good_infer){
     std::cout << "Failed when extracting point features !" << std::endl;
   }
@@ -94,33 +99,20 @@ bool FeatureDetector::Detect(cv::Mat& image, Eigen::Matrix<float, 259, Eigen::Dy
 
 bool FeatureDetector::Detect(cv::Mat& image, Eigen::Matrix<float, 259, Eigen::Dynamic> &features, 
     std::vector<Eigen::Vector4d>& lines){
-  Eigen::Matrix<float, 259, Eigen::Dynamic> junctions;
-  bool good_infer = DetectKeyframeFeatures(image, features, lines, junctions, false);
-  if(!good_infer){
-    std::cout << "Failed when extracting point features !" << std::endl;
-  }
-  return good_infer; 
+  return DetectKeyframeFeatures(image, features, lines, nullptr, 0);
 }
 
 bool FeatureDetector::Detect(cv::Mat& image, Eigen::Matrix<float, 259, Eigen::Dynamic> &features, 
     std::vector<Eigen::Vector4d>& lines, Eigen::Matrix<float, 259, Eigen::Dynamic>& junctions){
-  bool good_infer = DetectKeyframeFeatures(image, features, lines, junctions, true);
-  if(!good_infer){
-    std::cout << "Failed when extracting point features !" << std::endl;
-  }
-  return good_infer; 
+  return DetectKeyframeFeatures(image, features, lines, &junctions, 0);
 }
 
 bool FeatureDetector::Detect(cv::Mat& image_left, cv::Mat& image_right, 
     Eigen::Matrix<float, 259, Eigen::Dynamic> & left_features, 
     Eigen::Matrix<float, 259, Eigen::Dynamic> & right_features){
-  bool good_infer_left = Detect(image_left, left_features);
-  bool good_infer_right = Detect(image_right, right_features);
-  bool good_infer = good_infer_left & good_infer_right;
-  if(!good_infer){
-    std::cout << "Failed when extracting point features !" << std::endl;
-  }
-  return good_infer; 
+  std::future<bool> right = std::async(std::launch::async, [&]{ return Detect(image_right, right_features, 1); });
+  const bool good_infer_left = Detect(image_left, left_features, 0);
+  return right.get() && good_infer_left;
 }
 
 bool FeatureDetector::Detect(cv::Mat& image_left, cv::Mat& image_right, 
@@ -128,24 +120,17 @@ bool FeatureDetector::Detect(cv::Mat& image_left, cv::Mat& image_right,
     Eigen::Matrix<float, 259, Eigen::Dynamic> & right_features, 
     std::vector<Eigen::Vector4d>& left_lines, 
     std::vector<Eigen::Vector4d>& right_lines){
-  bool good_infer_left = Detect(image_left, left_features, left_lines);
-  bool good_infer_right = Detect(image_right, right_features, right_lines);
-  bool good_infer = good_infer_left & good_infer_right;
-  if(!good_infer){
-    std::cout << "Failed when extracting point features !" << std::endl;
-  }
-  return good_infer; 
+  std::future<bool> right = std::async(std::launch::async, 
+      [&]{ return DetectKeyframeFeatures(image_right, right_features, right_lines, nullptr, 1); });
+  const bool good_infer_left = DetectKeyframeFeatures(image_left, left_features, left_lines, nullptr, 0);
+  return right.get() && good_infer_left;
 }
 
 bool FeatureDetector::Detect(cv::Mat& image_left, cv::Mat& image_right, Eigen::Matrix<float, 259, Eigen::Dynamic> & left_features, 
     Eigen::Matrix<float, 259, Eigen::Dynamic> & right_features, std::vector<Eigen::Vector4d>& left_lines, 
     std::vector<Eigen::Vector4d>& right_lines, Eigen::Matrix<float, 259, Eigen::Dynamic>& junctions){
-  bool good_infer_left = Detect(image_left, left_features, left_lines, junctions);
-  bool good_infer_right = Detect(image_right, right_features, right_lines);
-
-  bool good_infer = good_infer_left & good_infer_right;
-  if(!good_infer){
-    std::cout << "Failed when extracting point features !" << std::endl;
-  }
-  return good_infer; 
+  std::future<bool> right = std::async(std::launch::async, 
+      [&]{ return DetectKeyframeFeatures(image_right, right_features, right_lines, nullptr, 1); });
+  const bool good_infer_left = DetectKeyframeFeatures(image_left, left_features, left_lines, &junctions, 0);
+  return right.get() && good_infer_left;
 }

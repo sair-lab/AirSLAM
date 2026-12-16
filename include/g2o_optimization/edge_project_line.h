@@ -24,6 +24,7 @@ class EdgeSE3ProjectLine
   bool read(std::istream &is);
   bool write(std::ostream &os) const;
   void computeError();
+  void linearizeOplus();
 
   Eigen::Vector3d cam_project(const g2o::Line3D &line) const;
 
@@ -42,6 +43,7 @@ class EdgeStereoSE3ProjectLine
   bool read(std::istream &is);
   bool write(std::ostream &os) const;
   void computeError();
+  void linearizeOplus();
 
   Eigen::Vector3d cam_project(const g2o::Line3D &line) const;
 

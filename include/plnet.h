@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "read_configs.h"
+#include "tensorrt_session.h"
 #include "tensorrt_compat.h"
 
 // PLNet runs as one TensorRT engine built from output/plnet.onnx (see scripts/merge_plnet_onnx.py). The engine has
@@ -25,14 +26,15 @@ class PLNet {
 
   bool build();
 
-  bool infer(const cv::Mat &image, Eigen::Matrix<float, 259, Eigen::Dynamic> &features,
-      std::vector<Eigen::Vector4d>& lines, Eigen::Matrix<float, 259, Eigen::Dynamic>& junctions, bool junction_detection = false);
+  // junctions / features: nullptr if they are not needed. Calls with different sessions (0 or 1) can run at the same
+  // time in different threads.
+  bool infer(const cv::Mat &image, Eigen::Matrix<float, 259, Eigen::Dynamic> *features,
+      std::vector<Eigen::Vector4d>& lines, Eigen::Matrix<float, 259, Eigen::Dynamic> *junctions, int session = 0);
 
  private:
   // device memory of one engine output; TensorRT asks for it once the output size is known
   class OutputBuffer : public nvinfer1::IOutputAllocator {
    public:
-    ~OutputBuffer() override;
 #if NV_TENSORRT_MAJOR >= 10
     void* reallocateOutputAsync(char const* name, void* current, uint64_t size, uint64_t alignment,
                                 cudaStream_t stream) noexcept override;
@@ -42,50 +44,37 @@ class PLNet {
     void notifyShape(char const* name, nvinfer1::Dims const& dims) noexcept override;
     size_t Volume() const;
 
-    void* device = nullptr;
-    uint64_t capacity = 0;
+    TensorBuffer buffer;
     nvinfer1::Dims dims{};
-    std::vector<float> host;
+  };
+
+  // execution context with its own CUDA stream and buffers
+  struct Session {
+    ~Session();
+    std::unique_ptr<nvinfer1::IExecutionContext> context;
+    cudaStream_t stream = nullptr;
+    TensorBuffer input;
+    std::map<std::string, std::unique_ptr<OutputBuffer>> outputs;
   };
 
   PLNetConfig plnet_config_;
 
   std::unique_ptr<nvinfer1::IRuntime> runtime_;
   std::unique_ptr<nvinfer1::ICudaEngine> engine_;
-  std::unique_ptr<nvinfer1::IExecutionContext> context_;
-  cudaStream_t stream_ = nullptr;
-  void* input_device_ = nullptr;
-  std::vector<float> input_host_;
-  std::map<std::string, std::unique_ptr<OutputBuffer>> outputs_;
+  Session sessions_[2];
 
-  int input_width;
-  int input_height;
   int resized_width;
   int resized_height;
 
-  float w_scale;
-  float h_scale;
-
   bool build_engine();
   bool load_engine();
+  bool init_session(Session& session);
   bool HasOutput(const char* name) const;
 
-  bool process_image(const cv::Mat &image);
+  void extract_lines(Session& session, std::vector<Eigen::Vector4d>& lines, std::vector<std::vector<bool>>* junction_map);
 
-  bool process_output(Eigen::Matrix<float, 259, Eigen::Dynamic> &features,
-      std::vector<Eigen::Vector4d>& lines, Eigen::Matrix<float, 259, Eigen::Dynamic>& junctions, bool junction_detection);
-
-  bool keypoints_decoder(const float* scores, const float* descriptors, Eigen::Matrix<float, 259, Eigen::Dynamic> &features);
-
-  bool junction_detector(const float* scores, const float* descriptors,
-      std::vector<std::vector<bool>>& junction_map, Eigen::Matrix<float, 259, Eigen::Dynamic> &junctions);
-
-  std::vector<size_t> sort_indexes(std::vector<float> &data);
-  int clip(int val, int max);
-
-  void detect_point(const float* heat_map, Eigen::Matrix<float, 259, Eigen::Dynamic>& features, int h, int w, float threshold, int border, int top_k);
-
-  void extract_descriptors(const float *descriptors, Eigen::Matrix<float, 259, Eigen::Dynamic> &features, int h, int w, int s);
+  void junction_detector(const float* scores, const float* descriptors,
+      const std::vector<std::vector<bool>>& junction_map, Eigen::Matrix<float, 259, Eigen::Dynamic> &junctions);
 };
 
 typedef std::shared_ptr<PLNet> PLNetPtr;

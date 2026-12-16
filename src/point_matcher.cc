@@ -49,7 +49,7 @@ void PointMatcher::NormalizeKeypoints(const Eigen::Matrix<float, 259, Eigen::Dyn
 
 int PointMatcher::MatchingPoints(const Eigen::Matrix<float, 259, Eigen::Dynamic>& features0,
                                   const Eigen::Matrix<float, 259, Eigen::Dynamic>& features1, 
-                                  std::vector<cv::DMatch>& matches, bool outlier_rejection){
+                                  std::vector<cv::DMatch>& matches, bool outlier_rejection, int session){
   if(features0.cols() < 1 || features1.cols() < 1){
     return 0;
   }
@@ -65,7 +65,7 @@ int PointMatcher::MatchingPoints(const Eigen::Matrix<float, 259, Eigen::Dynamic>
   if(_config.matcher == 0){ // lightglue
     Eigen::Matrix<int, Eigen::Dynamic, 2> matches_index;
     Eigen::Matrix<float, Eigen::Dynamic, 1> matches_score;
-    _lightglue->infer(normalized_features0.bottomRows(258), normalized_features1.bottomRows(258), matches_index, matches_score);
+    _lightglue->infer(normalized_features0, normalized_features1, matches_index, matches_score, session);
 
     for (size_t i = 0; i < matches_index.rows(); i++) {
       matches.emplace_back(matches_index(i, 0), matches_index(i, 1), 1.0 - matches_score(i));

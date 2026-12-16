@@ -15,6 +15,7 @@
 
 #include "3rdparty/tensorrtbuffer/include/buffers.h"
 #include "read_configs.h"
+#include "tensorrt_session.h"
 
 using tensorrt_buffer::TensorRTUniquePtr;
 
@@ -25,10 +26,12 @@ public:
 
     bool build();
 
-    bool infer(const Eigen::Matrix<float, 258, Eigen::Dynamic> &features0,
-               const Eigen::Matrix<float, 258, Eigen::Dynamic> &features1,
+    // features: score (not used), normalized keypoint, descriptor
+    // Calls with different sessions (0 or 1) can run at the same time in different threads.
+    bool infer(const Eigen::Matrix<float, 259, Eigen::Dynamic> &features0,
+               const Eigen::Matrix<float, 259, Eigen::Dynamic> &features1,
                Eigen::Matrix<int, Eigen::Dynamic, 2> &matches_index,
-               Eigen::Matrix<float, Eigen::Dynamic, 1> &matches_score);
+               Eigen::Matrix<float, Eigen::Dynamic, 1> &matches_score, int session = 0);
 
     void save_engine();
 
@@ -36,29 +39,15 @@ public:
 
 private:
     PointMatcherConfig lightglue_config_;
-    std::vector<int> indices0_;
-    std::vector<int> indices1_;
-    std::vector<float> mscores0_;
-    std::vector<float> mscores1_;
-
-    nvinfer1::Dims keypoints_0_dims_{};
-    nvinfer1::Dims descriptors_0_dims_{};
-    nvinfer1::Dims keypoints_1_dims_{};
-    nvinfer1::Dims descriptors_1_dims_{};
-
     std::shared_ptr<nvinfer1::ICudaEngine> engine_;
-    std::shared_ptr<nvinfer1::IExecutionContext> context_;
+    std::unique_ptr<TensorRTSession> sessions_[2];
+
+    bool build_engine();
 
     bool construct_network(TensorRTUniquePtr<nvinfer1::IBuilder> &builder,
                            TensorRTUniquePtr<nvinfer1::INetworkDefinition> &network,
                            TensorRTUniquePtr<nvinfer1::IBuilderConfig> &config,
                            TensorRTUniquePtr<nvonnxparser::IParser> &parser) const;
-
-    bool process_input(const tensorrt_buffer::BufferManager &buffers,
-                       const Eigen::Matrix<float, 258, Eigen::Dynamic> &features0,
-                       const Eigen::Matrix<float, 258, Eigen::Dynamic> &features1);
-
-    bool process_output(const tensorrt_buffer::BufferManager &buffers, Eigen::Matrix<int, Eigen::Dynamic, 2> &matches_index, Eigen::Matrix<float, Eigen::Dynamic, 1> &matches_score);
 
 };
 

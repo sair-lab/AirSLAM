@@ -14,6 +14,7 @@
 
 #include "3rdparty/tensorrtbuffer/include/buffers.h"
 #include "read_configs.h"
+#include "tensorrt_session.h"
 
 using tensorrt_buffer::TensorRTUniquePtr;
 
@@ -23,47 +24,26 @@ public:
 
     bool build();
 
-    bool infer(const cv::Mat &image, Eigen::Matrix<float, 259, Eigen::Dynamic> &features);
+    // Calls with different sessions (0 or 1) can run at the same time in different threads.
+    bool infer(const cv::Mat &image, Eigen::Matrix<float, 259, Eigen::Dynamic> &features, int session = 0);
 
     void save_engine();
 
     bool deserialize_engine();
 
 private:
-    int input_width;
-    int input_height;
-    int resized_width;
-    int resized_height;
-    float w_scale;
-    float h_scale; 
-
     SuperPointConfig super_point_config_;
-    nvinfer1::Dims input_dims_{};
-    nvinfer1::Dims semi_dims_{};
-    nvinfer1::Dims desc_dims_{};
     std::shared_ptr<nvinfer1::ICudaEngine> engine_;
-    std::shared_ptr<nvinfer1::IExecutionContext> context_;
+    std::unique_ptr<TensorRTSession> sessions_[2];
     bool has_raw_scores_ = false;   // the engine has the output scores_raw (sub-pixel keypoints)
-    std::vector<std::vector<int>> keypoints_;
-    std::vector<std::vector<float>> descriptors_;
+
+    bool build_engine();
 
     bool construct_network(TensorRTUniquePtr<nvinfer1::IBuilder> &builder,
                            TensorRTUniquePtr<nvinfer1::INetworkDefinition> &network,
                            TensorRTUniquePtr<nvinfer1::IBuilderConfig> &config,
                            TensorRTUniquePtr<nvonnxparser::IParser> &parser) const;
 
-    bool process_input(const tensorrt_buffer::BufferManager &buffers, const cv::Mat &image);
-
-    bool process_output(const tensorrt_buffer::BufferManager &buffers, Eigen::Matrix<float, 259, Eigen::Dynamic> &features);
-
-    bool keypoints_decoder(const float* scores, const float* descriptors, Eigen::Matrix<float, 259, Eigen::Dynamic> &features,
-                           const float* raw_scores = nullptr);
-
-    std::vector<size_t> sort_indexes(std::vector<float> &data);
-    int clip(int val, int max);
-
-    void detect_point(const float* heat_map, Eigen::Matrix<float, 259, Eigen::Dynamic>& features, int h, int w, float threshold, int border, int top_k);
-    void extract_descriptors(const float *descriptors, Eigen::Matrix<float, 259, Eigen::Dynamic> &features, int h, int w, int s);
 };
 
 typedef std::shared_ptr<SuperPoint> SuperPointPtr;

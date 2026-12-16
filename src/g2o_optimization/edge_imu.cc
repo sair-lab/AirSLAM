@@ -77,6 +77,53 @@ void EdgeIMU::computeError() {
   // std::cout << "---------------------------------------------------------------------------------------" << std::endl;
 }
 
+void EdgeIMU::linearizeOplus() {
+  const VIPose& pose1 = static_cast<const VertexVIPose*>(_vertices[0])->estimate();
+  const Eigen::Vector3d& v1 = static_cast<const VertexVelocity*>(_vertices[1])->estimate();
+  const Eigen::Vector3d& gyr_bias = static_cast<const VertexGyrBias*>(_vertices[2])->estimate();
+  const VIPose& pose2 = static_cast<const VertexVIPose*>(_vertices[4])->estimate();
+  const Eigen::Vector3d& v2 = static_cast<const VertexVelocity*>(_vertices[5])->estimate();
+  const Eigen::Matrix3d& Rwg = static_cast<const VertexGDirection*>(_vertices[6])->estimate().Rwg;
+
+  const double dt = preinteration->dT;
+  const Eigen::Vector3d gw = Rwg * g;
+  const Eigen::Matrix3d Rbw1 = pose1.Rwb.transpose();
+  const Eigen::Matrix3d Rb1b2 = Rbw1 * pose2.Rwb;
+  const Eigen::Matrix3d E = preinteration->GetDeltaRotation(gyr_bias).transpose() * Rb1b2;
+  Eigen::Vector3d er;
+  SO3Log(E, er);
+  const Eigen::Matrix3d Jr_inv = InverseRightJacobian(er);
+
+  // rows: rotation, velocity, position
+  for(size_t i = 0; i < _jacobianOplus.size(); i++) _jacobianOplus[i].setZero();
+
+  // pose 1 (rotation, translation) and velocity 1
+  _jacobianOplus[0].block<3, 3>(0, 0) = -Jr_inv * Rb1b2.transpose();
+  _jacobianOplus[0].block<3, 3>(3, 0) = Hat(Rbw1 * (v2 - v1 - gw * dt));
+  _jacobianOplus[0].block<3, 3>(6, 0) = Hat(Rbw1 * (pose2.twb - pose1.twb - v1 * dt - gw * dt * dt / 2));
+  _jacobianOplus[0].block<3, 3>(6, 3) = -Eigen::Matrix3d::Identity();
+  _jacobianOplus[1].block<3, 3>(3, 0) = -Rbw1;
+  _jacobianOplus[1].block<3, 3>(6, 0) = -Rbw1 * dt;
+
+  // biases
+  _jacobianOplus[2].block<3, 3>(0, 0) = -Jr_inv * E.transpose()
+      * RightJacobian(preinteration->JRg * (gyr_bias - preinteration->bg)) * preinteration->JRg;
+  _jacobianOplus[2].block<3, 3>(3, 0) = -preinteration->JVg;
+  _jacobianOplus[2].block<3, 3>(6, 0) = -preinteration->JPg;
+  _jacobianOplus[3].block<3, 3>(3, 0) = -preinteration->JVa;
+  _jacobianOplus[3].block<3, 3>(6, 0) = -preinteration->JPa;
+
+  // pose 2 and velocity 2
+  _jacobianOplus[4].block<3, 3>(0, 0) = Jr_inv;
+  _jacobianOplus[4].block<3, 3>(6, 3) = Rb1b2;
+  _jacobianOplus[5].block<3, 3>(3, 0) = Rbw1;
+
+  // gravity direction
+  const Eigen::Matrix<double, 3, 2> J_gravity = (Rbw1 * Rwg * Hat(g)).leftCols<2>();
+  _jacobianOplus[6].block<3, 2>(3, 0) = J_gravity * dt;
+  _jacobianOplus[6].block<3, 2>(6, 0) = J_gravity * dt * dt / 2;
+}
+
 void EdgeIMU::PrintError() {
   const VertexVIPose* vp1 = static_cast<const VertexVIPose*>(_vertices[0]);
   const VertexVelocity* vv1= static_cast<const VertexVelocity*>(_vertices[1]);
@@ -136,8 +183,18 @@ void EdgeGyr::computeError(){
   // std::cout << "---------------------------------------------------------------------------------------" << std::endl;
 }
 
+void EdgeGyr::linearizeOplus(){
+  _jacobianOplusXi = -Eigen::Matrix3d::Identity();
+  _jacobianOplusXj.setIdentity();
+}
+
 void EdgeAcc::computeError(){
   const VertexAccBias* va1= static_cast<const VertexAccBias*>(_vertices[0]);
   const VertexAccBias* va2= static_cast<const VertexAccBias*>(_vertices[1]);
   _error = va2->estimate() - va1->estimate();
+}
+
+void EdgeAcc::linearizeOplus(){
+  _jacobianOplusXi = -Eigen::Matrix3d::Identity();
+  _jacobianOplusXj.setIdentity();
 }

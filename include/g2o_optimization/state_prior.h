@@ -17,6 +17,7 @@ class EdgeStatePrior : public g2o::BaseMultiEdge<15, Eigen::Matrix<double, 15, 1
   virtual bool read(std::istream& is){return false;}
   virtual bool write(std::ostream& os) const{return false;}
   void computeError();
+  void linearizeOplus();
 
   StatePrior prior;
 };

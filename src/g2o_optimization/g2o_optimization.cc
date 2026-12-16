@@ -7,6 +7,7 @@
 #include <opencv2/core/eigen.hpp>
 #include <eigen3/Eigen/Dense>
 
+#include <g2o/core/hyper_graph_action.h>
 #include <g2o/core/block_solver.h>
 #include <g2o/core/optimization_algorithm_levenberg.h>
 #include <g2o/solvers/eigen/linear_solver_eigen.h>
@@ -24,6 +25,50 @@
 #include "g2o_optimization/edge_project_line.h"
 #include "g2o_optimization/edge_relative_pose.h"
 #include "g2o_optimization/state_prior.h"
+#include "g2o_optimization/robust_levenberg.h"
+#include "g2o_optimization/vertex_line3d.h"
+
+namespace {
+
+// Initial damping of the problems with IMU constraints. The default of g2o is a fraction of the largest diagonal element
+// of the Hessian; here this is the bias random walk (about 1e10), and the damping then holds back poses and points for
+// about 10 iterations.
+const double kInertialInitialDamping = 1.0;
+// With this damping a problem converges in a few iterations; the rest is skipped. Not used without IMU constraints: with
+// the default damping small decreases also occur before the convergence.
+const double kInertialConvergenceGain = 1e-5;
+
+// stops optimize() when the error decreases by less than a fraction gain of it (0: never)
+class ConvergenceStop : public g2o::HyperGraphAction{
+ public:
+  ConvergenceStop(g2o::SparseOptimizer& optimizer, double gain): _optimizer(optimizer), _gain(gain){
+    _optimizer.addPostIterationAction(this);
+    _optimizer.setForceStopFlag(&_stop);
+  }
+  ~ConvergenceStop(){
+    _optimizer.setForceStopFlag(nullptr);
+    _optimizer.removePostIterationAction(this);
+  }
+  // before every optimize()
+  void Reset(){
+    _stop = false;
+    _last_chi2 = -1;
+  }
+  g2o::HyperGraphAction* operator()(const g2o::HyperGraph*, Parameters*) override{
+    const double chi2 = _optimizer.activeRobustChi2();
+    if(_last_chi2 >= chi2 && _last_chi2 - chi2 < _gain * chi2) _stop = true;
+    _last_chi2 = chi2;
+    return this;
+  }
+
+ private:
+  g2o::SparseOptimizer& _optimizer;
+  const double _gain;
+  bool _stop = false;
+  double _last_chi2 = -1;
+};
+
+}  // namespace
 
 void AddFrameVertex(FramePtr frame, MapOfPoses& poses, int id_camera, bool fix_this_frame){
   int frame_id = frame->GetFrameId();
@@ -100,7 +145,7 @@ void LocalmapOptimization(MapOfPoses& poses, MapOfPoints3d& points, MapOfLine3d&
   // 1. optimizer
   g2o::SparseOptimizer optimizer;
   auto linear_solver = g2o::make_unique<g2o::LinearSolverEigen<g2o::BlockSolverX::PoseMatrixType>>();
-  g2o::OptimizationAlgorithmLevenberg *solver = new g2o::OptimizationAlgorithmLevenberg(
+  RobustLevenberg *solver = new RobustLevenberg(
     g2o::make_unique<g2o::BlockSolverX>(std::move(linear_solver)));
 
   optimizer.setVerbose(false);
@@ -139,7 +184,7 @@ void LocalmapOptimization(MapOfPoses& poses, MapOfPoints3d& points, MapOfLine3d&
   // 4. line vertex
   int max_line_id = max_point_id;
   for(auto& kv : lines){
-    g2o::VertexLine3D* line_vertex = new g2o::VertexLine3D();
+    VertexLine3D* line_vertex = new VertexLine3D();
     line_vertex->setEstimateData(kv.second.line_3d);
     int line_id = kv.first+max_point_id;
     max_line_id = std::max(max_line_id, line_id);
@@ -381,7 +426,10 @@ void LocalmapOptimization(MapOfPoses& poses, MapOfPoints3d& points, MapOfLine3d&
   }
 
   // solve 
+  if(!imu_constraints.empty()) solver->setUserLambdaInit(kInertialInitialDamping);
+  ConvergenceStop convergence_stop(optimizer, imu_constraints.empty() ? 0 : kInertialConvergenceGain);
   optimizer.initializeOptimization();
+  convergence_stop.Reset();
   optimizer.optimize(5);
 
   // check inlier observations
@@ -419,6 +467,7 @@ void LocalmapOptimization(MapOfPoses& poses, MapOfPoints3d& points, MapOfLine3d&
 
   // optimize again without the outliers
   optimizer.initializeOptimization(0);
+  convergence_stop.Reset();
   optimizer.optimize(15);
 
 
@@ -460,7 +509,7 @@ void LocalmapOptimization(MapOfPoses& poses, MapOfPoints3d& points, MapOfLine3d&
 
   // lines
   for(MapOfLine3d::iterator it = lines.begin(); it != lines.end(); ++it){
-    g2o::VertexLine3D* line_vertex = static_cast<g2o::VertexLine3D*>(optimizer.vertex(it->first+max_point_id));
+    VertexLine3D* line_vertex = static_cast<VertexLine3D*>(optimizer.vertex(it->first+max_point_id));
     it->second.line_3d = line_vertex->estimate();
   } 
 
@@ -502,7 +551,7 @@ int FrameOptimization(MapOfPoses& poses, MapOfPoints3d& points, MapOfLine3d& lin
   // 1. optimizer
   g2o::SparseOptimizer optimizer;
   auto linear_solver = g2o::make_unique<g2o::LinearSolverDense<g2o::BlockSolverX::PoseMatrixType>>();
-  g2o::OptimizationAlgorithmLevenberg *solver = new g2o::OptimizationAlgorithmLevenberg(
+  RobustLevenberg *solver = new RobustLevenberg(
     g2o::make_unique<g2o::BlockSolverX>(std::move(linear_solver)));
 
   optimizer.setVerbose(false);
@@ -549,7 +598,7 @@ int FrameOptimization(MapOfPoses& poses, MapOfPoints3d& points, MapOfLine3d& lin
   // 4. line vertex
   int max_line_id = max_point_id;
   for(auto& kv : lines){
-    g2o::VertexLine3D* line_vertex = new g2o::VertexLine3D();
+    VertexLine3D* line_vertex = new VertexLine3D();
     line_vertex->setEstimateData(kv.second.line_3d);
     int line_id = kv.first+max_point_id;
     max_line_id = std::max(max_line_id, line_id);
@@ -761,11 +810,14 @@ int FrameOptimization(MapOfPoses& poses, MapOfPoints3d& points, MapOfLine3d& lin
 
   // solve
   const int its[4]={10, 10, 10, 10};  
+  if(!imu_constraints.empty()) solver->setUserLambdaInit(kInertialInitialDamping);
+  ConvergenceStop convergence_stop(optimizer, imu_constraints.empty() ? 0 : kInertialConvergenceGain);
 
   int num_outlier = 0;
   for(size_t iter = 0; iter < 3; iter++){
     current_frame->setEstimate(current_pose);
     optimizer.initializeOptimization(0);
+    convergence_stop.Reset();
     optimizer.optimize(its[iter]);
   
     num_outlier=0;
@@ -939,7 +991,7 @@ bool IMUInitialization(MapOfPoses& poses, MapOfVelocity& velocities, Bias& bias,
   // 1. optimizer
   g2o::SparseOptimizer optimizer;
   auto linear_solver = g2o::make_unique<g2o::LinearSolverEigen<g2o::BlockSolverX::PoseMatrixType>>();
-  g2o::OptimizationAlgorithmLevenberg *solver = new g2o::OptimizationAlgorithmLevenberg(
+  RobustLevenberg *solver = new RobustLevenberg(
     g2o::make_unique<g2o::BlockSolverX>(std::move(linear_solver)));
 
   optimizer.setVerbose(false);
@@ -1476,7 +1528,7 @@ void PoseGraphOptimization(MapOfPoses& poses, std::vector<CameraPtr>& camera_lis
   // 1. optimizer
   g2o::SparseOptimizer optimizer;
   auto linear_solver = g2o::make_unique<g2o::LinearSolverEigen<g2o::BlockSolverX::PoseMatrixType>>();
-  g2o::OptimizationAlgorithmLevenberg *solver = new g2o::OptimizationAlgorithmLevenberg(
+  RobustLevenberg *solver = new RobustLevenberg(
     g2o::make_unique<g2o::BlockSolverX>(std::move(linear_solver)));
 
   optimizer.setVerbose(false);
@@ -1534,7 +1586,7 @@ void GlobalBA(MapPtr _map, const OptimizationConfig& cfg, bool point_outlier_rej
   // 1. optimizer
   g2o::SparseOptimizer optimizer;
   auto linear_solver = g2o::make_unique<g2o::LinearSolverEigen<g2o::BlockSolverX::PoseMatrixType>>();
-  g2o::OptimizationAlgorithmLevenberg *solver = new g2o::OptimizationAlgorithmLevenberg(
+  RobustLevenberg *solver = new RobustLevenberg(
     g2o::make_unique<g2o::BlockSolverX>(std::move(linear_solver)));
 
   optimizer.setVerbose(false);
@@ -1588,7 +1640,7 @@ void GlobalBA(MapPtr _map, const OptimizationConfig& cfg, bool point_outlier_rej
     MaplinePtr mpl = kv.second;
     if(!mpl || !mpl->IsValid()) continue;
 
-    g2o::VertexLine3D* line_vertex = new g2o::VertexLine3D();
+    VertexLine3D* line_vertex = new VertexLine3D();
     line_vertex->setEstimateData(mpl->GetLine3D());
     int line_id = kv.first + max_point_id;
     max_line_id = std::max(max_line_id, line_id);
@@ -1996,7 +2048,7 @@ void GlobalBA(MapPtr _map, const OptimizationConfig& cfg, bool point_outlier_rej
     if(!mpl || !mpl->IsValid()) continue;
 
     int line_id = kv.first+max_point_id;
-    g2o::VertexLine3D* line_vertex = static_cast<g2o::VertexLine3D*>(optimizer.vertex(line_id));
+    VertexLine3D* line_vertex = static_cast<VertexLine3D*>(optimizer.vertex(line_id));
     if(line_vertex){
       g2o::Line3D line_3d = line_vertex->estimate();
       mpl->SetLine3D(line_3d);

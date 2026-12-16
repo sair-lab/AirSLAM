@@ -1,6 +1,7 @@
 #include "map_builder.h"
 
 #include <assert.h>
+#include <future>
 #include <iostream> 
 #include <Eigen/Core> 
 #include <Eigen/Geometry> 
@@ -22,7 +23,7 @@
 #include "stage_times.h"
 #include "debug.h"
 
-MapBuilder::MapBuilder(VisualOdometryConfigs& configs, ros::NodeHandle nh): _shutdown(false), _feature_thread_stop(false), 
+MapBuilder::MapBuilder(VisualOdometryConfigs& configs, ros::NodeHandle nh): _data_buffer(4), _tracking_data_buffer(6), _feature_thread_stop(false), 
     _tracking_trhead_stop(false), _init(false), _insert_next_keyframe(false), _track_id(0), _line_track_id(0), _configs(configs){
   _camera = std::shared_ptr<Camera>(new Camera(configs.camera_config_path));
   _preinteration_keyframe.SetNoiseAndWalk(_camera->GyrNoise(), _camera->AccNoise(), _camera->GyrWalk(), _camera->AccWalk());
@@ -45,28 +46,12 @@ void MapBuilder::AddInput(InputDataPtr data){
   data->image_left = image_left_rect;
   data->image_right = image_right_rect;
 
-  while(_data_buffer.size() > 3 && !_shutdown){
-    usleep(2000);
-  }
-
-  _buffer_mutex.lock();
-  _data_buffer.push(data);
-  _buffer_mutex.unlock();
+  _data_buffer.Push(data);
 }
 
 void MapBuilder::ExtractFeatureThread(){
-  while(!_shutdown || !_data_buffer.empty()){
-    if(_data_buffer.empty()){
-      usleep(2000);
-      continue;
-    }
-
-    InputDataPtr input_data;
-    _buffer_mutex.lock();
-    input_data = _data_buffer.front();
-    _data_buffer.pop();
-    _buffer_mutex.unlock();
-
+  InputDataPtr input_data;
+  while(_data_buffer.Pop(input_data)){
     StageTimes::Clock::time_point t_frame = StageTimes::Clock::now();
     int frame_id = input_data->index;
     double timestamp = input_data->time;
@@ -81,13 +66,24 @@ void MapBuilder::ExtractFeatureThread(){
     std::vector<Eigen::Vector4d> left_lines, right_lines;
     std::vector<cv::DMatch> matches, stereo_matches;
     int good_stereo_point = 0;
+    bool matched_to_keyframe = false;
     FrameType frame_type;
     if(!_init || _insert_next_keyframe){
       Eigen::Matrix<float, 259, Eigen::Dynamic> junctions;
       StageTimes::Clock::time_point t = StageTimes::Clock::now();
       _feature_detector->Detect(image_left_rect, image_right_rect, left_features, right_features, left_lines, right_lines, junctions);
       t = GlobalStageTimes().Lap("feature.detect_stereo", t);
+      // with the matching to the last keyframe at the same time
+      std::future<void> keyframe_matching;
+      if(_init && _point_matcher->ParallelSessions()){
+        keyframe_matching = std::async(std::launch::async, [&]{
+          ScopedStage stage("feature.match_keyframe");
+          _point_matcher->MatchingPoints(_last_keyframe_feature->GetAllFeatures(), left_features, matches, true, 1);
+        });
+        matched_to_keyframe = true;
+      }
       _point_matcher->MatchingPoints(left_features, right_features, stereo_matches, false);
+      if(keyframe_matching.valid()) keyframe_matching.get();
       GlobalStageTimes().Lap("feature.match_stereo", t);
       frame->AddLeftFeatures(left_features, left_lines);
       good_stereo_point = frame->AddRightFeatures(right_features, right_lines, stereo_matches);
@@ -105,10 +101,9 @@ void MapBuilder::ExtractFeatureThread(){
     }
 
     if(_init){
-      const Eigen::Matrix<float, 259, Eigen::Dynamic> features_last_keyframe = _last_keyframe_feature->GetAllFeatures();
-      {
+      if(!matched_to_keyframe){
         ScopedStage stage("feature.match_keyframe");
-        _point_matcher->MatchingPoints(features_last_keyframe, left_features, matches, true);
+        _point_matcher->MatchingPoints(_last_keyframe_feature->GetAllFeatures(), left_features, matches, true);
       }
       int enough_match = AddKeyframeCheck(_last_keyframe_feature, frame, matches);
 
@@ -154,33 +149,16 @@ void MapBuilder::ExtractFeatureThread(){
     GlobalStageTimes().Lap(frame_type == FrameType::NormalFrame ? "feature.frame_total.normal" : 
         "feature.frame_total.keyframe", t_frame);
 
-    while(_tracking_data_buffer.size() > 5){
-      usleep(2000);
-    }
-
-    _tracking_mutex.lock();
-    _tracking_data_buffer.push(tracking_data);
-    _tracking_mutex.unlock();
+    _tracking_data_buffer.Push(tracking_data);
   }  
 
-  _stop_mutex.lock();
+  _tracking_data_buffer.Close();
   _feature_thread_stop = true;
-  _stop_mutex.unlock();
 }
 
 void MapBuilder::TrackingThread(){ 
-  while(!_shutdown || !_data_buffer.empty() || !_tracking_data_buffer.empty()){
-    if(_tracking_data_buffer.empty()){
-      usleep(2000);
-      continue;
-    }
-
-    TrackingDataPtr tracking_data;
-    _tracking_mutex.lock();
-    tracking_data = _tracking_data_buffer.front();
-    _tracking_data_buffer.pop();
-    _tracking_mutex.unlock();
-
+  TrackingDataPtr tracking_data;
+  while(_tracking_data_buffer.Pop(tracking_data)){
     FramePtr frame = tracking_data->frame;
     FrameType frame_type = tracking_data->frame_type;
     FramePtr ref_keyframe = tracking_data->ref_keyframe;
@@ -263,9 +241,7 @@ void MapBuilder::TrackingThread(){
     }
   }  
 
-  _stop_mutex.lock();
   _tracking_trhead_stop = true;
-  _stop_mutex.unlock();
 }
 
 int MapBuilder::TrackFrame(FramePtr ref_frame, FramePtr current_frame, std::vector<cv::DMatch>& matches, Preinteration& _preinteration){
@@ -711,12 +687,11 @@ void MapBuilder::SaveMap(const std::string& map_root){
 }
 
 void MapBuilder::Stop(){
-  _stop_mutex.lock();
-  _shutdown = true;
-  _stop_mutex.unlock();
-  _ros_publisher->ShutDown();
+  // the frames in the buffers are still processed
+  _data_buffer.Close();
   _feature_thread.join();
   _tracking_thread.join();
+  _ros_publisher->ShutDown();
 }
 
 bool MapBuilder::IsStopped(){

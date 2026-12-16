@@ -9,7 +9,9 @@ class FeatureDetector{
 public:
   FeatureDetector(const PLNetConfig& plnet_config);
 
-  bool Detect(cv::Mat& image, Eigen::Matrix<float, 259, Eigen::Dynamic> &features);
+  // Stereo pairs are processed in two threads. The functions for one image use session 0 of the networks by default,
+  // calls with the sessions 0 and 1 can run at the same time.
+  bool Detect(cv::Mat& image, Eigen::Matrix<float, 259, Eigen::Dynamic> &features, int session = 0);
   bool Detect(cv::Mat& image, Eigen::Matrix<float, 259, Eigen::Dynamic> &features, std::vector<Eigen::Vector4d>& lines);
   bool Detect(cv::Mat& image, Eigen::Matrix<float, 259, Eigen::Dynamic> &features, std::vector<Eigen::Vector4d>& lines, Eigen::Matrix<float, 259, Eigen::Dynamic>& junctions);
 
@@ -30,7 +32,7 @@ public:
 private:
   // Detects points (and, with PLNet, lines and junctions) on one image with the keyframe detector.
   bool DetectKeyframeFeatures(cv::Mat& image, Eigen::Matrix<float, 259, Eigen::Dynamic> &features,
-      std::vector<Eigen::Vector4d>& lines, Eigen::Matrix<float, 259, Eigen::Dynamic>& junctions, bool junction_detection);
+      std::vector<Eigen::Vector4d>& lines, Eigen::Matrix<float, 259, Eigen::Dynamic>* junctions, int session);
 
   PLNetConfig _plnet_config;
   bool _use_plnet;
