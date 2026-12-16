@@ -3,6 +3,8 @@
 //
 #include "super_point.h"
 #include "stage_times.h"
+#include "subpixel.h"
+#include "tensorrt_compat.h"
 #include <utility>
 #include <unordered_map>
 #include <opencv2/opencv.hpp>
@@ -18,8 +20,16 @@ SuperPoint::SuperPoint(const SuperPointConfig &super_point_config): resized_widt
 
 bool SuperPoint::build() {
     // cudaSetDevice(2);
+    const char* raw_name = "scores_raw";
     if(deserialize_engine()){
-        return true;
+        has_raw_scores_ = tensorrt_compat::GetBindingIndex(engine_.get(), raw_name) >= 0;
+        if(!super_point_config_.subpixel || has_raw_scores_){
+            return true;
+        }
+        // an engine from a model without scores_raw: rebuild it, the model may have it
+        std::cout << "SuperPoint: " << super_point_config_.engine_file << " has no output scores_raw, rebuilding it from "
+                  << super_point_config_.onnx_file << std::endl;
+        engine_.reset();
     }
     auto builder = TensorRTUniquePtr<nvinfer1::IBuilder>(nvinfer1::createInferBuilder(gLogger.getTRTLogger()));
     if (!builder) {
@@ -77,7 +87,12 @@ bool SuperPoint::build() {
     ASSERT(network->getNbInputs() == 1);
     input_dims_ = network->getInput(0)->getDimensions();
     ASSERT(input_dims_.nbDims == 4);
-    ASSERT(network->getNbOutputs() == 2);
+    ASSERT(network->getNbOutputs() >= 2);
+    has_raw_scores_ = tensorrt_compat::GetBindingIndex(engine_.get(), raw_name) >= 0;
+    if(super_point_config_.subpixel && !has_raw_scores_){
+        std::cout << "SuperPoint: " << super_point_config_.onnx_file << " has no output scores_raw "
+                  << "(scripts/fix_superpoint_onnx.py), the keypoints stay at integer pixels" << std::endl;
+    }
     semi_dims_ = network->getOutput(0)->getDimensions();
     ASSERT(semi_dims_.nbDims == 3);
     desc_dims_ = network->getOutput(1)->getDimensions();
@@ -112,12 +127,23 @@ bool SuperPoint::infer(const cv::Mat &image_, Eigen::Matrix<float, 259, Eigen::D
     StageTimes::Clock::time_point t = StageTimes::Clock::now();
     input_height = image_.rows;
     input_width = image_.cols;
+    cv::Mat image;
+    if(super_point_config_.native_size){
+        // image pixels; the network needs a multiple of 8, the last (at most 7) rows / columns are cropped
+        resized_width = input_width / 8 * 8;
+        resized_height = input_height / 8 * 8;
+        image = image_(cv::Rect(0, 0, resized_width, resized_height));
+    }else{
+        cv::resize(image_, image, cv::Size(resized_width, resized_height));
+    }
     h_scale = (float)input_height / resized_height;
     w_scale = (float)input_width / resized_width;
-    cv::Mat image;
-    cv::resize(image_, image, cv::Size(resized_width, resized_height));
+    if(super_point_config_.native_size){
+        h_scale = 1.f;
+        w_scale = 1.f;
+    }
 
-    assert(tensorrt_compat::GetNbBindings(engine_.get()) == 3);
+    assert(tensorrt_compat::GetNbBindings(engine_.get()) == (has_raw_scores_ ? 4 : 3));
 
     const int input_index = tensorrt_compat::GetBindingIndex(engine_.get(), super_point_config_.input_tensor_names[0].c_str());
 
@@ -277,9 +303,11 @@ void SuperPoint::extract_descriptors(const float *descriptors, Eigen::Matrix<flo
   features.block(3, 0, features.rows() - 3, features.cols()) = descriptor_matrix;
 }
 
-bool SuperPoint::keypoints_decoder(const float* scores, const float* descriptors, Eigen::Matrix<float, 259, Eigen::Dynamic> &features){
+bool SuperPoint::keypoints_decoder(const float* scores, const float* descriptors, Eigen::Matrix<float, 259, Eigen::Dynamic> &features,
+    const float* raw_scores){
   detect_point(scores, features, resized_height, resized_width, super_point_config_.keypoint_threshold, 
       super_point_config_.remove_borders, super_point_config_.max_keypoints);
+  if(raw_scores) RefineKeypointsSubpixel(raw_scores, resized_height, resized_width, features);
   extract_descriptors(descriptors, features, resized_height / 8, resized_width / 8, 8);
 
   features.block(1, 0, 1, features.cols()) = features.block(1, 0, 1, features.cols()) * w_scale;
@@ -294,7 +322,9 @@ bool SuperPoint::process_output(const BufferManager &buffers, Eigen::Matrix<floa
     auto *output_score = static_cast<float *>(buffers.getHostBuffer(super_point_config_.output_tensor_names[0]));
     auto *output_desc = static_cast<float *>(buffers.getHostBuffer(super_point_config_.output_tensor_names[1]));
 
-    keypoints_decoder(output_score, output_desc, features);
+    const float *raw_scores = (super_point_config_.subpixel && has_raw_scores_) ?
+        static_cast<const float *>(buffers.getHostBuffer("scores_raw")) : nullptr;
+    keypoints_decoder(output_score, output_desc, features, raw_scores);
     return true;
 }
 

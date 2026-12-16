@@ -7,6 +7,8 @@ plnet:
   max_keypoints: 400
   keypoint_threshold: 0.004
   remove_borders: 4 
+  subpixel: 1          # sub-pixel keypoints
+  native_points: 1     # keypoints at the image size (0: image stretched to 512x512); lines always from 512x512
   line_threshold: 0.8
   line_length_threshold: 50
 

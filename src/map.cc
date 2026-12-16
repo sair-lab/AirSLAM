@@ -758,10 +758,33 @@ void Map::LocalMapOptimization(FramePtr new_frame){
     }
   }
 
+  // weak motion priors of keyframes inserted while lost (keyframe.lost_motion_prior): they keep a keyframe without
+  // shared map points connected to the previous one; sigma grows with the gap, 0.1 m and 2 deg per second
+  // (at least 1 cm and 0.2 deg)
+  VectorOfRelativePoseConstraints motion_priors;
+  for(const FramePtr& frame : neighbor_frames){
+    FramePtr previous = frame->PreviousFrame();
+    if(!frame->HasMotionPrior() || !previous || !poses.count(previous->GetFrameId())) continue;
+    RelativePoseConstraintPtr c = std::make_shared<RelativePoseConstraint>();
+    c->id_pose1 = previous->GetFrameId();
+    c->id_pose2 = frame->GetFrameId();
+    c->id_camera1 = c->id_camera2 = 0;
+    c->Rc1c2 = frame->MotionPrior().block<3, 3>(0, 0);
+    c->tc1c2 = frame->MotionPrior().block<3, 1>(0, 3);
+    const double dt = std::max(frame->MotionPriorDt(), 0.0);
+    const double sigma_r = std::max(2.0 * M_PI / 180.0 * dt, 0.2 * M_PI / 180.0);
+    const double sigma_t = std::max(0.1 * dt, 0.01);
+    c->information.setZero();
+    c->information.diagonal() << Eigen::Vector3d::Constant(1.0 / (sigma_r * sigma_r)),
+        Eigen::Vector3d::Constant(1.0 / (sigma_t * sigma_t));
+    motion_priors.push_back(c);
+  }
+
   {
     ScopedStage stage("mapping.local_ba_solve");
     LocalmapOptimization(poses, points, lines, velocities, biases, camera_list, mono_point_constraints, 
-        stereo_point_constraints, mono_line_constraints, stereo_line_constraints, imu_constraints, Rwg, _backend_optimization_config);
+        stereo_point_constraints, mono_line_constraints, stereo_line_constraints, imu_constraints, Rwg, _backend_optimization_config,
+        motion_priors.empty() ? nullptr : &motion_priors);
   }
 
   // erase point outliers

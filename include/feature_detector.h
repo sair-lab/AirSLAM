@@ -35,6 +35,7 @@ private:
   PLNetConfig _plnet_config;
   bool _use_plnet;
   bool _use_superpoint;  // normal frames
+  bool _points_from_superpoint = false;  // plnet.native_points with PLNet: keyframe keypoints from SuperPoint
   SuperPointPtr _superpoint;
 #if AIRSLAM_PLNET_SUPPORTED
   PLNetPtr _plnet;

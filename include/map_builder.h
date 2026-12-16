@@ -73,6 +73,9 @@ public:
 
   int FramePoseOptimization(FramePtr frame0, FramePtr frame, std::vector<MappointPtr>& mappoints, std::vector<int>& inliers, 
       Preinteration& preinteration);
+  // pose (and IMU velocity) of a frame that lost tracking (keyframe.lost_handling)
+  PoseSource MotionModelPose(FramePtr frame0, FramePtr frame1, Preinteration& preinteration, Eigen::Matrix4d& Twc,
+      Eigen::Vector3d& vwb);
   int AddKeyframeCheck(FramePtr ref_keyframe, FramePtr current_frame, const std::vector<cv::DMatch>&);
   void InsertKeyframe(FramePtr frame);
 
@@ -111,6 +114,7 @@ private:
   FramePtr _last_keyframe_feature;
   FramePtr _last_keyframe_tracking;
   FramePtr _last_tracked_frame;
+  FramePtr _cv_prev, _cv_last;  // last two frames tracked against the map (constant velocity model)
   cv::Mat _last_keyimage;
 
   cv::Mat key_image_pub;

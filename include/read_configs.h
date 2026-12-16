@@ -22,6 +22,13 @@ struct PLNetConfig{
   int max_keypoints;
   float keypoint_threshold;
   int remove_borders;
+  // 1: sub-pixel keypoints (SuperPoint and PLNet points, not the lines): quadratic fit on the heat map before the
+  // non-maximum suppression (model output scores_raw), descriptors sampled at the refined positions
+  int subpixel;
+  // 1: keypoints from SuperPoint at the image size (cropped to a multiple of 8) on every frame, keyframes included
+  // (PLNet then gives only the lines and junctions, at 512x512); 0: upstream, images stretched to 512x512. The
+  // reprojection error thresholds (optimization) are in image pixels: with native keypoints they can be tighter.
+  int native_points;
 
   float line_threshold;
   float line_length_threshold;
@@ -34,6 +41,8 @@ struct PLNetConfig{
     max_keypoints = plnet_node["max_keypoints"].as<int>();
     keypoint_threshold = plnet_node["keypoint_threshold"].as<float>();
     remove_borders = plnet_node["remove_borders"].as<int>();
+    subpixel = plnet_node["subpixel"] ? plnet_node["subpixel"].as<int>() : 1;
+    native_points = plnet_node["native_points"] ? plnet_node["native_points"].as<int>() : 1;
 
     line_threshold = plnet_node["line_threshold"].as<float>();
     line_length_threshold = plnet_node["line_length_threshold"].as<float>();
@@ -73,6 +82,8 @@ struct SuperPointConfig {
   int max_keypoints;
   float keypoint_threshold;
   int remove_borders;
+  int subpixel = 0;   // see PLNetConfig::subpixel
+  int native_size = 0;   // 1: network input at the image size (cropped to a multiple of 8), else 512x512
   int dla_core;
   std::vector<std::string> input_tensor_names;
   std::vector<std::string> output_tensor_names;
@@ -134,6 +145,8 @@ struct KeyframeConfig {
     max_num_match = keyframe_node["max_num_match"].as<int>();
     tracking_point_rate = keyframe_node["tracking_point_rate"].as<float>();
     tracking_parallax_rate = keyframe_node["tracking_parallax_rate"].as<double>();
+    lost_handling = keyframe_node["lost_handling"] ? keyframe_node["lost_handling"].as<int>() : 1;
+    lost_motion_prior = keyframe_node["lost_motion_prior"] ? keyframe_node["lost_motion_prior"].as<int>() : 1;
   }
 
   int min_init_stereo_feature;
@@ -142,6 +155,12 @@ struct KeyframeConfig {
   int max_num_match;
   float tracking_point_rate;
   double tracking_parallax_rate;
+  // 1: a frame that loses tracking gets a motion-model pose (IMU preintegration, else constant velocity), and the
+  // plausibility checks of the next frames refer to it; 0: upstream behaviour (the pose of the last tracked frame).
+  int lost_handling;
+  // 1 (needs lost_handling): a keyframe inserted while lost, with a constant-velocity / stationary pose, gets a weak
+  // relative-pose prior to its previous keyframe in the local BA (sigma 0.1 m and 2 deg per second of gap)
+  int lost_motion_prior;
 };
 
 struct OptimizationConfig{

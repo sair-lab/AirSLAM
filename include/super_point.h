@@ -43,6 +43,7 @@ private:
     nvinfer1::Dims desc_dims_{};
     std::shared_ptr<nvinfer1::ICudaEngine> engine_;
     std::shared_ptr<nvinfer1::IExecutionContext> context_;
+    bool has_raw_scores_ = false;   // the engine has the output scores_raw (sub-pixel keypoints)
     std::vector<std::vector<int>> keypoints_;
     std::vector<std::vector<float>> descriptors_;
 
@@ -55,7 +56,8 @@ private:
 
     bool process_output(const tensorrt_buffer::BufferManager &buffers, Eigen::Matrix<float, 259, Eigen::Dynamic> &features);
 
-    bool keypoints_decoder(const float* scores, const float* descriptors, Eigen::Matrix<float, 259, Eigen::Dynamic> &features);
+    bool keypoints_decoder(const float* scores, const float* descriptors, Eigen::Matrix<float, 259, Eigen::Dynamic> &features,
+                           const float* raw_scores = nullptr);
 
     std::vector<size_t> sort_indexes(std::vector<float> &data);
     int clip(int val, int max);

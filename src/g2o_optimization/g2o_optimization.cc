@@ -80,7 +80,8 @@ void LocalmapOptimization(MapOfPoses& poses, MapOfPoints3d& points, MapOfLine3d&
     MapOfVelocity& velocities, MapOfBias& biases, std::vector<CameraPtr>& camera_list, 
     VectorOfMonoPointConstraints& mono_point_constraints, VectorOfStereoPointConstraints& stereo_point_constraints, 
     VectorOfMonoLineConstraints& mono_line_constraints, VectorOfStereoLineConstraints& stereo_line_constraints,
-    VectorOfIMUConstraints& imu_constraints, const Eigen::Matrix3d& Rwg, const OptimizationConfig& cfg){
+    VectorOfIMUConstraints& imu_constraints, const Eigen::Matrix3d& Rwg, const OptimizationConfig& cfg,
+    const VectorOfRelativePoseConstraints* relative_pose_constraints){
 
   // std::cout << "---------LocalmapOptimization----------" << std::endl;
   // std::cout << "poses.size = " << poses.size() << std::endl;
@@ -341,6 +342,22 @@ void LocalmapOptimization(MapOfPoses& poses, MapOfPoints3d& points, MapOfLine3d&
     optimizer.addEdge(e_acc);
     gyr_edges.push_back(e_gyr);
     acc_edges.push_back(e_acc);
+  }
+
+  // relative pose priors (weak motion priors of keyframes inserted while lost)
+  if(relative_pose_constraints){
+    for(const RelativePoseConstraintPtr& rpc : *relative_pose_constraints){
+      g2o::OptimizableGraph::Vertex* v1 = dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(rpc->id_pose1));
+      g2o::OptimizableGraph::Vertex* v2 = dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(rpc->id_pose2));
+      if(!v1 || !v2) continue;
+      EdgeRelativePose* e = new EdgeRelativePose();
+      e->setVertex(0, v1);
+      e->setVertex(1, v2);
+      e->Rc1c2 = rpc->Rc1c2;
+      e->tc1c2 = rpc->tc1c2;
+      e->setInformation(rpc->information);
+      optimizer.addEdge(e);
+    }
   }
 
   // solve 

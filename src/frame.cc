@@ -453,6 +453,16 @@ void Frame::RemoveMappoint(int idx){
   }
 }
 
+const char* PoseSourceName(PoseSource source){
+  switch(source){
+    case PoseSource::Visual: return "visual";
+    case PoseSource::Imu: return "imu";
+    case PoseSource::ConstantVelocity: return "constant_velocity";
+    case PoseSource::Stationary: return "stationary";
+  }
+  return "unknown";
+}
+
 Eigen::Matrix4d Frame::IMUPose(){
   return _imu_pose;
 }

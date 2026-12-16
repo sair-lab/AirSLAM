@@ -4,6 +4,8 @@ plnet:
   max_keypoints: 400
   keypoint_threshold: 0.004
   remove_borders: 4 
+  subpixel: 1          # sub-pixel keypoints
+  native_points: 1     # keypoints at the image size (0: image stretched to 512x512); lines always from 512x512
   line_threshold: 0.7
   line_length_threshold: 50
 
@@ -16,6 +18,8 @@ point_matcher:
 
 keyframe:
   min_init_stereo_feature: 90
+  lost_handling: 1        # lost frames get a motion-model pose (IMU or constant velocity)
+  lost_motion_prior: 1    # weak relative-pose prior for keyframes inserted while lost
   lost_num_match: 10
   min_num_match: 30
   max_num_match: 80
@@ -24,8 +28,8 @@ keyframe:
 
 optimization:
   tracking:
-    mono_point: 50
-    stereo_point: 75
+    mono_point: 12
+    stereo_point: 16
     mono_line: 50
     stereo_line: 75
     rate: 0.5

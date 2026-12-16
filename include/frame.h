@@ -24,6 +24,11 @@
 #define FRAME_GRID_ROWS 48
 #define FRAME_GRID_COLS 64
 
+// Origin of a frame's pose: tracked against the map (Visual), or, for a frame that lost tracking, a motion model
+// (keyframe.lost_handling): IMU preintegration, constant velocity, or the last pose (Stationary).
+enum class PoseSource { Visual, Imu, ConstantVelocity, Stationary };
+const char* PoseSourceName(PoseSource source);
+
 class Frame{
 public:
   Frame();
@@ -37,6 +42,16 @@ public:
   bool PoseFixed();
   void SetPose(const Eigen::Matrix4d& pose);
   Eigen::Matrix4d& GetPose();
+  void SetPoseSource(PoseSource source) { _pose_source = source; }
+  PoseSource GetPoseSource() const { return _pose_source; }
+  // weak motion prior of a keyframe inserted while lost (keyframe.lost_motion_prior): T_prev^-1 * T_this at insertion
+  // and the time gap to the previous keyframe; not serialized
+  void SetMotionPrior(const Eigen::Matrix4d& T_prev_this, double dt) {
+    _has_motion_prior = true; _motion_prior = T_prev_this; _motion_prior_dt = dt;
+  }
+  bool HasMotionPrior() const { return _has_motion_prior; }
+  const Eigen::Matrix4d& MotionPrior() const { return _motion_prior; }
+  double MotionPriorDt() const { return _motion_prior_dt; }
 
   // point features
   bool FindGrid(float& x, float& y, int& grid_x, int& grid_y);
@@ -225,6 +240,10 @@ private:
   // for re-localization, word id <-> sentecnse indeces
   std::map<DBoW2::WordId, std::vector<int>> _sentence_ids_of_word;
   std::vector<std::vector<DBoW2::WordId>> _sentences;
+  PoseSource _pose_source = PoseSource::Visual;
+  bool _has_motion_prior = false;
+  Eigen::Matrix4d _motion_prior = Eigen::Matrix4d::Identity();
+  double _motion_prior_dt = 0.0;
 };
 
 typedef std::shared_ptr<Frame> FramePtr;

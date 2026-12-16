@@ -18,12 +18,14 @@
 
 #include "3rdparty/tensorrtbuffer/include/logger.h"
 #include "stage_times.h"
+#include "subpixel.h"
 
 using namespace tensorrt_log;
 
 namespace {
 const char* kInputName = "input";
 const char* kOutputNames[] = {"scores", "descriptors", "lines_adjusted", "scores_line"};
+const char* kRawScoresName = "scores_raw";   // heat map before the non-maximum suppression (sub-pixel keypoints)
 }  // namespace
 
 PLNet::OutputBuffer::~OutputBuffer() {
@@ -93,7 +95,22 @@ bool PLNet::build() {
       return false;
     }
   }
+  if (HasOutput(kRawScoresName)) {
+    auto& output = outputs_[kRawScoresName];
+    output.reset(new OutputBuffer());
+    if (!context_->setOutputAllocator(kRawScoresName, output.get())) return false;
+  } else if (plnet_config_.subpixel) {
+    std::cout << "PLNet: " << plnet_config_.plnet_onnx << " has no output " << kRawScoresName
+              << " (scripts/merge_plnet_onnx.py), the keypoints stay at integer pixels" << std::endl;
+  }
   return true;
+}
+
+bool PLNet::HasOutput(const char* name) const {
+  for (int i = 0; i < engine_->getNbIOTensors(); ++i) {
+    if (std::strcmp(engine_->getIOTensorName(i), name) == 0) return true;
+  }
+  return false;
 }
 
 bool PLNet::build_engine() {
@@ -152,7 +169,20 @@ bool PLNet::load_engine() {
   file.read(plan.data(), size);
   if (size == 0 || !file) return false;
   engine_.reset(runtime_->deserializeCudaEngine(plan.data(), size));
-  if (!engine_ || engine_->getNbIOTensors() != 1 + int(sizeof(kOutputNames) / sizeof(kOutputNames[0]))) return false;
+  if (!engine_) return false;
+  for (const char* name : kOutputNames) {
+    if (!HasOutput(name)) {
+      engine_.reset();
+      return false;
+    }
+  }
+  // an engine from a model without scores_raw: rebuild it when sub-pixel keypoints are wanted, the model may have it
+  if (plnet_config_.subpixel && !HasOutput(kRawScoresName)) {
+    std::cout << "PLNet: " << plnet_config_.plnet_engine << " has no output " << kRawScoresName << ", rebuilding it"
+              << std::endl;
+    engine_.reset();
+    return false;
+  }
   // the engine is built for one input size
   nvinfer1::Dims dims = engine_->getProfileShape(kInputName, 0, nvinfer1::OptProfileSelector::kMAX);
   if (dims.nbDims != 4 || dims.d[2] != resized_height || dims.d[3] != resized_width) {
@@ -176,6 +206,7 @@ bool PLNet::infer(const cv::Mat &image, Eigen::Matrix<float, 259, Eigen::Dynamic
   t = GlobalStageTimes().Lap("plnet.execute", t);
 
   for (auto& kv : outputs_) {
+    if (kv.first == kRawScoresName && !plnet_config_.subpixel) continue;
     OutputBuffer& output = *kv.second;
     output.host.resize(output.Volume());
     if (output.host.empty()) continue;
@@ -326,6 +357,12 @@ void PLNet::extract_descriptors(const float *descriptors, Eigen::Matrix<float, 2
 
 bool PLNet::keypoints_decoder(const float* scores, const float* descriptors, Eigen::Matrix<float, 259, Eigen::Dynamic> &features){
   detect_point(scores, features, resized_height, resized_width, plnet_config_.keypoint_threshold, plnet_config_.remove_borders, plnet_config_.max_keypoints);
+  if (plnet_config_.subpixel && outputs_.count(kRawScoresName)) {
+    const std::vector<float>& raw = outputs_[kRawScoresName]->host;
+    if (raw.size() == size_t(resized_width * resized_height)) {
+      RefineKeypointsSubpixel(raw.data(), resized_height, resized_width, features);
+    }
+  }
   extract_descriptors(descriptors, features, resized_height / 8, resized_width / 8, 8);
   return true;
 }

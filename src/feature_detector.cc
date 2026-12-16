@@ -17,14 +17,20 @@ FeatureDetector::FeatureDetector(const PLNetConfig& plnet_config) : _plnet_confi
   _use_plnet = false;
 #endif
   _use_superpoint = _plnet_config.use_superpoint || !_use_plnet;
+  // native-size keypoints come from SuperPoint, on keyframes too
+  _points_from_superpoint = _plnet_config.native_points && _use_plnet;
   std::cout << "Feature detector: keyframes " << (_use_plnet ? "PLNet (points and lines)" : "SuperPoint (points only, no lines)")
-            << ", other frames " << (_use_superpoint ? "SuperPoint" : "PLNet") << std::endl;
+            << ", other frames " << (_use_superpoint ? "SuperPoint" : "PLNet")
+            << (_plnet_config.native_points ? "; keypoints from SuperPoint at the image size" : "")
+            << (_plnet_config.subpixel ? ", sub-pixel" : "") << std::endl;
 
-  if(_use_superpoint){
+  if(_use_superpoint || _points_from_superpoint){
     SuperPointConfig superpoint_config;
     superpoint_config.max_keypoints = plnet_config.max_keypoints;
     superpoint_config.keypoint_threshold = plnet_config.keypoint_threshold;
     superpoint_config.remove_borders = plnet_config.remove_borders;
+    superpoint_config.subpixel = plnet_config.subpixel;
+    superpoint_config.native_size = plnet_config.native_points;
     superpoint_config.dla_core = -1;
 
     superpoint_config.input_tensor_names.push_back("input");
@@ -57,6 +63,12 @@ bool FeatureDetector::DetectKeyframeFeatures(cv::Mat& image, Eigen::Matrix<float
   lines.clear();
   junctions.resize(259, 0);
 #if AIRSLAM_PLNET_SUPPORTED
+  if(_use_plnet && _points_from_superpoint){
+    // lines and junctions from PLNet (512x512), keypoints from SuperPoint at the image size
+    Eigen::Matrix<float, 259, Eigen::Dynamic> plnet_points;
+    if(!_plnet->infer(image, plnet_points, lines, junctions, junction_detection)) return false;
+    return _superpoint->infer(image, features);
+  }
   if(_use_plnet){
     return _plnet->infer(image, features, lines, junctions, junction_detection);
   }

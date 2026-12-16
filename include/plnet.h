@@ -68,6 +68,7 @@ class PLNet {
 
   bool build_engine();
   bool load_engine();
+  bool HasOutput(const char* name) const;
 
   bool process_image(const cv::Mat &image);
 

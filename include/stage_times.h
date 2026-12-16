@@ -29,6 +29,12 @@ class StageTimes {
     return now;
   }
 
+  // Counts an event (e.g. a frame that lost tracking); Save() lists the counts after the stage table.
+  void Count(const std::string& name, long n = 1) {
+    std::lock_guard<std::mutex> lock(_mutex);
+    _counts[name] += n;
+  }
+
   void Save(const std::string& path) const {
     std::lock_guard<std::mutex> lock(_mutex);
     std::ofstream out(path);
@@ -43,16 +49,20 @@ class StageTimes {
       out << kv.first << ' ' << v.size() << ' ' << sum / v.size() << ' ' << q(0.5) << ' ' << q(0.95) << ' '
           << v.back() << ' ' << sum / 1e3 << '\n';
     }
+    if (!_counts.empty()) out << "count n\n";
+    for (const auto& kv : _counts) out << kv.first << ' ' << kv.second << '\n';
   }
 
   void Clear() {
     std::lock_guard<std::mutex> lock(_mutex);
     _times.clear();
+    _counts.clear();
   }
 
  private:
   mutable std::mutex _mutex;
   std::map<std::string, std::vector<double>> _times;
+  std::map<std::string, long> _counts;
 };
 
 // Process-wide instance used by all modules (feature detection, matching, tracking, local mapping).

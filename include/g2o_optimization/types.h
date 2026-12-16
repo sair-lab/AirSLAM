@@ -240,6 +240,7 @@ struct RelativePoseConstraint{
 
   Eigen::Matrix3d Rc1c2;
   Eigen::Vector3d tc1c2;
+  Eigen::Matrix<double, 6, 6> information = Eigen::Matrix<double, 6, 6>::Identity();  // rotation, translation
 
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 
@@ -251,6 +252,7 @@ struct RelativePoseConstraint{
 		id_camera2 = other.id_camera2;
 		Rc1c2 = other.Rc1c2;
 		tc1c2 = other.tc1c2;
+		information = other.information;
 		return *this;
 	}
 };

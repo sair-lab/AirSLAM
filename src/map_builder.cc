@@ -206,6 +206,8 @@ void MapBuilder::TrackingThread(){
       InsertKeyframe(frame);
       _last_keyframe_tracking = frame;
       _last_tracked_frame = frame;
+      _cv_prev = nullptr;
+      _cv_last = frame;
       _last_keyimage = image_left_rect;
 
       PublishFrame(frame, image_left_rect, frame_type, matches);
@@ -224,12 +226,31 @@ void MapBuilder::TrackingThread(){
 
     frame->SetPreviousFrame(ref_keyframe);
 
-    if(track_inliers > _configs.keyframe_config.lost_num_match){ 
+    const KeyframeConfig& kc = _configs.keyframe_config;
+    const bool lost = track_inliers <= kc.lost_num_match;
+    GlobalStageTimes().Count(lost ? "frames_lost" : (track_inliers <= kc.min_num_match ? "frames_weak" : "frames_tracked"));
+    if(lost) GlobalStageTimes().Count(std::string("lost_pose_") + PoseSourceName(frame->GetPoseSource()));
+    // with lost handling, a lost frame carries its motion-model pose: the next plausibility checks refer to it
+    if(kc.lost_handling || !lost){
       _last_tracked_frame = frame;
+    }
+    if(!lost){
+      _cv_prev = _cv_last;
+      _cv_last = frame;
     }
 
     if(frame_type == FrameType::KeyFrame){
       std::cout << "insert keyframe, id = " << frame->GetFrameId() << std::endl;
+      if(lost){
+        GlobalStageTimes().Count("keyframes_lost");
+        const PoseSource source = frame->GetPoseSource();
+        if(kc.lost_handling && kc.lost_motion_prior &&
+            (source == PoseSource::ConstantVelocity || source == PoseSource::Stationary)){
+          frame->SetMotionPrior(ref_keyframe->GetPose().inverse() * frame->GetPose(),
+              frame->GetTimestamp() - ref_keyframe->GetTimestamp());
+          GlobalStageTimes().Count("keyframes_motion_prior");
+        }
+      }
       ScopedStage stage("tracking.insert_keyframe");
       InsertKeyframe(frame);
       _last_keyframe_tracking = frame;
@@ -312,6 +333,7 @@ int MapBuilder::FramePoseOptimization(FramePtr frame0, FramePtr frame1, std::vec
   int frame_id1 = frame1->GetFrameId();
   
   bool predict_by_pnp = true;
+  PoseSource guess_source = PoseSource::Visual;  // PnP or the last tracked pose
   if(imu_init && preinteration.Valid() && preinteration.dT < 2.0){
     Eigen::Matrix4d Twb1;
     Eigen::Matrix4d Twb0 = frame0->IMUPose();
@@ -321,6 +343,7 @@ int MapBuilder::FramePoseOptimization(FramePtr frame0, FramePtr frame1, std::vec
     Eigen::Vector3d check_dp = Twc.block<3, 1>(0, 3) - _last_tracked_frame->GetPose().block<3, 1>(0, 3);
     if(check_dp.norm() < 1.0){
       predict_by_pnp = false;
+      guess_source = PoseSource::Imu;
     }
   }
 
@@ -414,6 +437,21 @@ int MapBuilder::FramePoseOptimization(FramePtr frame0, FramePtr frame1, std::vec
     mono_point_constraints, stereo_point_constraints, mono_line_constraints, stereo_line_constraints,
     imu_constraints, Rwg, _configs.tracking_optimization_config);
 
+  frame1->SetPoseSource(PoseSource::Visual);
+  if(num_inliers <= _configs.keyframe_config.lost_num_match){
+    // lost: the pose stays the initial guess; with lost handling, a guess from PnP or the last pose (Visual) is
+    // replaced by a motion model, an IMU prediction is kept
+    if(_configs.keyframe_config.lost_handling){
+      PoseSource source = guess_source;
+      if(guess_source == PoseSource::Visual){
+        source = MotionModelPose(frame0, frame1, preinteration, Twc, vwb);
+        frame1->SetPose(Twc);
+        frame1->SetVelocaity(vwb);
+      }
+      frame1->SetPoseSource(source);
+    }
+  }
+
   if(num_inliers > _configs.keyframe_config.lost_num_match ){
     // set frame pose
     Eigen::Matrix4d frame_pose = Eigen::Matrix4d::Identity();
@@ -443,6 +481,42 @@ int MapBuilder::FramePoseOptimization(FramePtr frame0, FramePtr frame1, std::vec
   }
 
   return num_inliers;
+}
+
+PoseSource MapBuilder::MotionModelPose(FramePtr frame0, FramePtr frame1, Preinteration& preinteration,
+    Eigen::Matrix4d& Twc, Eigen::Vector3d& vwb){
+  vwb.setZero();
+  // 1. IMU preintegration from the reference keyframe
+  if(_map->IMUInit() && preinteration.Valid() && preinteration.dT < 2.0){
+    Eigen::Matrix4d Twb1;
+    preinteration.Predict(frame0->IMUPose(), frame0->GetVelocity(), Twb1, vwb);
+    Twc = Twb1 * frame1->GetCamera()->CameraToBody();
+    return PoseSource::Imu;
+  }
+  // 2. constant velocity of the last two tracked frames, extrapolated to the time of this frame
+  if(_cv_prev && _cv_last && _cv_last->GetTimestamp() > _cv_prev->GetTimestamp()){
+    const Eigen::Matrix4d& T0 = _cv_prev->GetPose();
+    const Eigen::Matrix4d& T1 = _cv_last->GetPose();
+    const Eigen::Matrix4d step = T0.inverse() * T1;
+    const double dt_last = frame1->GetTimestamp() - _cv_last->GetTimestamp();
+    const double ratio = dt_last / (_cv_last->GetTimestamp() - _cv_prev->GetTimestamp());
+    if(std::isfinite(ratio) && ratio >= 0.0 && ratio < 30.0){
+      const Eigen::AngleAxisd rotation(Eigen::Matrix3d(step.block<3, 3>(0, 0)));
+      Eigen::Matrix4d delta = Eigen::Matrix4d::Identity();
+      delta.block<3, 3>(0, 0) = Eigen::AngleAxisd(rotation.angle() * ratio, rotation.axis()).toRotationMatrix();
+      delta.block<3, 1>(0, 3) = step.block<3, 1>(0, 3) * ratio;
+      Twc = T1 * delta;
+      // the frame may become a keyframe and the start of the next IMU edge: a velocity, not zero
+      if(dt_last > 1e-3){
+        const Eigen::Matrix4d Twb1 = Twc * frame1->GetCamera()->BodyToCamera();
+        vwb = (Twb1.block<3, 1>(0, 3) - _cv_last->IMUPose().block<3, 1>(0, 3)) / dt_last;
+      }
+      return PoseSource::ConstantVelocity;
+    }
+  }
+  // 3. no model: the last pose
+  Twc = _last_tracked_frame->GetPose();
+  return PoseSource::Stationary;
 }
 
 // return value: 0 : select this frame as keyframe, 1 : select next frame as keyframe, 2 : not select keyframe

@@ -28,6 +28,9 @@ candidate whatever the order: the engine then gives the same lines as onnxruntim
 The engine must be built for one input size (PLNet::build_engine: min = opt = max): with a dynamic input size
 the TensorRT 10.8 builder (Myelin) fails on the stage-1 reshapes whose size depends on the number of lines.
 
+The model also outputs scores_raw, the keypoint heat map before its non-maximum suppression (scores keeps only the
+local maxima): PLNet::infer reads it for the sub-pixel refinement of the keypoints (plnet.subpixel).
+
 The unique pairs come out sorted by key, whereas the former C++ code kept them in order of first appearance:
 the detected lines are the same, only their order differs.
 
@@ -42,7 +45,7 @@ import numpy as np
 import onnx
 from onnx import TensorProto, helper, numpy_helper, version_converter
 
-OUTPUTS = ['scores', 'descriptors', 'lines_adjusted', 'scores_line']   # what PLNet::infer reads
+OUTPUTS = ['scores', 'descriptors', 'lines_adjusted', 'scores_line', 'scores_raw']   # what PLNet::infer reads
 S1_FROM_S0 = ['juncs_pred', 'lines_pred', 'loi_features', 'loi_features_thin', 'loi_features_aux']
 S1_FROM_GLUE = ['idx_lines_for_junctions', 'inverse', 'iskeep_index']
 GLUE_INT64 = {name: 'glue/' + name + '_int64' for name in S1_FROM_GLUE}   # what the glue writes
@@ -142,6 +145,13 @@ def first_candidate_by_min(nodes):
     scatter.attribute.append(helper.make_attribute('reduction', 'min'))
 
 
+def raw_scores_node(graph):
+    """Identity scores_raw of the heat map before the non-maximum suppression: scores = Where(keep, heat, 0)."""
+    where = [n for n in graph.node if 'scores' in n.output]
+    assert len(where) == 1 and where[0].op_type == 'Where', 'unexpected producer of scores'
+    return helper.make_node('Identity', [where[0].input[1]], ['scores_raw'], name='s0/scores_raw')
+
+
 def merge(s0_path, s1_path, out_path):
     s0, s1 = onnx.load(s0_path), onnx.load(s1_path)
     assert [o.version for o in s0.opset_import] == [o.version for o in s1.opset_import]
@@ -164,6 +174,10 @@ def merge(s0_path, s1_path, out_path):
     inits += s1_inits
 
     outs = {o.name: o for o in list(s0.graph.output) + list(s1.graph.output)}
+    nodes.append(raw_scores_node(s0.graph))
+    outs['scores_raw'] = onnx.ValueInfoProto()
+    outs['scores_raw'].CopyFrom(outs['scores'])
+    outs['scores_raw'].name = 'scores_raw'
     graph = helper.make_graph(nodes, 'plnet', list(s0.graph.input), [outs[o] for o in OUTPUTS], inits)
     model = helper.make_model(graph, opset_imports=list(s0.opset_import), producer_name='merge_plnet_onnx.py')
     model.ir_version = s0.ir_version
