@@ -4,9 +4,14 @@ image_height: 480
 image_width: 752
 use_imu: 1
 
+# default topics of the ROS 2 node
+left_image_topic: /cam0/image_raw
+right_image_topic: /cam1/image_raw
+imu_topic: /imu0
+
 depth_lower_thr: 0.1
 depth_upper_thr: 10.0
-max_y_diff: 1
+max_y_diff: 2
 
 # Calibration
 distortion_type: 1  # 0 for undistorted inputs, 1 for radial-tangential: [k1, k2, p1, p2, k3], 2 for equidistant/fisheye:  [k1, k2, k3, k4, 0].

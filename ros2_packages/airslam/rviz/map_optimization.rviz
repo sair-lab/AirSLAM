@@ -1,0 +1,214 @@
+Panels:
+- Class: rviz_common/Displays
+  Help Height: 78
+  Name: Displays
+  Property Tree Widget:
+    Expanded:
+    - /Global Options1
+    Splitter Ratio: 0.5029411911964417
+  Tree Height: 500
+- Class: rviz_common/Selection
+  Name: Selection
+- Class: rviz_common/Views
+  Expanded:
+  - /Current View1
+  Name: Views
+  Splitter Ratio: 0.5
+- Class: rviz_common/Time
+  Name: Time
+  SyncMode: 0
+  SyncSource: ''
+  Experimental: false
+Visualization Manager:
+  Class: ''
+  Displays:
+  - Alpha: 0.5
+    Cell Size: 1
+    Class: rviz_default_plugins/Grid
+    Color: 160; 160; 164
+    Enabled: false
+    Line Style:
+      Line Width: 0.029999999329447746
+      Value: Lines
+    Name: Grid
+    Normal Cell Count: 0
+    Offset:
+      X: 0
+      Y: 0
+      Z: 0
+    Plane: XY
+    Plane Cell Count: 10
+    Reference Frame: <Fixed Frame>
+    Value: false
+  - Class: rviz_default_plugins/Image
+    Enabled: false
+    Max Value: 1
+    Median window: 5
+    Min Value: 0
+    Name: Image
+    Normalize Range: true
+    Value: false
+    Topic:
+      Depth: 5
+      Durability Policy: Volatile
+      History Policy: Keep Last
+      Reliability Policy: Reliable
+      Value: /AirSLAM/feature
+  - Alpha: 1
+    Arrow Length: 0.30000001192092896
+    Axes Length: 0.10000000149011612
+    Axes Radius: 0.029999999329447746
+    Class: rviz_default_plugins/PoseArray
+    Color: 255; 25; 0
+    Enabled: true
+    Head Length: 0.07000000029802322
+    Head Radius: 0.029999999329447746
+    Name: PoseArray
+    Shaft Length: 0.23000000417232513
+    Shaft Radius: 0.009999999776482582
+    Shape: Axes
+    Value: true
+    Topic:
+      Depth: 5
+      Durability Policy: Volatile
+      History Policy: Keep Last
+      Reliability Policy: Reliable
+      Value: /AirSLAM/keyframe
+  - Class: rviz_default_plugins/Marker
+    Enabled: true
+    Name: Map lines
+    Namespaces: {}
+    Value: true
+    Topic:
+      Depth: 5
+      Durability Policy: Volatile
+      History Policy: Keep Last
+      Reliability Policy: Reliable
+      Value: /AirSLAM/mapline
+  - Alpha: 2
+    Buffer Length: 2
+    Class: rviz_default_plugins/Path
+    Color: 0; 255; 0
+    Enabled: true
+    Head Diameter: 0.30000001192092896
+    Head Length: 0.20000000298023224
+    Length: 0.30000001192092896
+    Line Style: Lines
+    Line Width: 0.029999999329447746
+    Name: Path
+    Offset:
+      X: 0
+      Y: 0
+      Z: 0
+    Pose Color: 255; 85; 255
+    Pose Style: None
+    Radius: 0.029999999329447746
+    Shaft Diameter: 0.10000000149011612
+    Shaft Length: 0.10000000149011612
+    Value: true
+    Topic:
+      Depth: 5
+      Durability Policy: Volatile
+      History Policy: Keep Last
+      Reliability Policy: Reliable
+      Value: /AirSLAM/odometry
+  - Alpha: 1
+    Autocompute Intensity Bounds: true
+    Autocompute Value Bounds:
+      Max Value: 3.1243062019348145
+      Min Value: -4.157317638397217
+      Value: true
+    Axis: Z
+    Channel Name: intensity
+    Class: rviz_default_plugins/PointCloud
+    Color: 255; 255; 255
+    Color Transformer: AxisColor
+    Decay Time: 0
+    Enabled: true
+    Invert Rainbow: false
+    Max Color: 0; 0; 0
+    Min Color: 0; 0; 0
+    Name: PointCloud
+    Position Transformer: XYZ
+    Selectable: true
+    Size (Pixels): 3
+    Size (m): 0.07999999821186066
+    Style: Squares
+    Use Fixed Frame: true
+    Use rainbow: true
+    Value: true
+    Topic:
+      Depth: 5
+      Durability Policy: Volatile
+      History Policy: Keep Last
+      Reliability Policy: Reliable
+      Value: /AirSLAM/map
+  - Alpha: 1
+    Axes Length: 1
+    Axes Radius: 0.10000000149011612
+    Class: rviz_default_plugins/Pose
+    Color: 255; 25; 0
+    Enabled: false
+    Head Length: 0.30000001192092896
+    Head Radius: 0.10000000149011612
+    Name: Pose
+    Shaft Length: 1
+    Shaft Radius: 0.05000000074505806
+    Shape: Axes
+    Value: false
+    Topic:
+      Depth: 5
+      Durability Policy: Volatile
+      History Policy: Keep Last
+      Reliability Policy: Reliable
+      Value: /AirSLAM/frame_pose
+  Enabled: true
+  Global Options:
+    Background Color: 255; 255; 255
+    Fixed Frame: map
+    Frame Rate: 30
+  Name: root
+  Tools:
+  - Class: rviz_default_plugins/Interact
+    Hide Inactive Objects: true
+  - Class: rviz_default_plugins/MoveCamera
+  - Class: rviz_default_plugins/Select
+  - Class: rviz_default_plugins/FocusCamera
+  - Class: rviz_default_plugins/Measure
+    Line color: 128; 128; 0
+  Value: true
+  Views:
+    Current:
+      Class: rviz_default_plugins/XYOrbit
+      Distance: 23.990734100341797
+      Enable Stereo Rendering:
+        Stereo Eye Separation: 0.05999999865889549
+        Stereo Focal Distance: 1
+        Swap Stereo Eyes: false
+        Value: false
+      Focal Point:
+        X: 2.7820076942443848
+        Y: -4.5823869705200195
+        Z: 3.28803580487147e-05
+      Focal Shape Fixed Size: true
+      Focal Shape Size: 0.05000000074505806
+      Invert Z Axis: false
+      Name: Current View
+      Near Clip Distance: 0.009999999776482582
+      Pitch: 0.9297959804534912
+      Target Frame: <Fixed Frame>
+      Yaw: 4.640068054199219
+      Value: XYOrbit (rviz_default_plugins)
+    Saved: null
+  Transformation:
+    Current:
+      Class: rviz_default_plugins/TF
+Window Geometry:
+  Height: 1000
+  Width: 1600
+  X: 60
+  Y: 30
+  Displays:
+    collapsed: false
+  Hide Left Dock: false
+  Hide Right Dock: true

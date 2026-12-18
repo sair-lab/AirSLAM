@@ -1,8 +1,11 @@
 plnet:
+  use_plnet: -1        # keyframes: 1 PLNet (points + lines), 0 SuperPoint (points only), -1 PLNet if TensorRT >= 8.6
   use_superpoint: 1
   max_keypoints: 400
   keypoint_threshold: 0.004
   remove_borders: 4 
+  subpixel: 1          # sub-pixel keypoints
+  native_points: 1     # keypoints at the image size (0: image stretched to 512x512); lines always from 512x512
   line_threshold: 0.75
   line_length_threshold: 50
 
@@ -15,6 +18,9 @@ point_matcher:
 
 keyframe:
   min_init_stereo_feature: 90
+  lost_handling: 1        # lost frames get a motion-model pose (IMU or constant velocity)
+  lost_motion_prior: 1    # weak relative-pose prior for keyframes inserted while lost
+  weak_retry: 1           # weakly tracked frames: optimize again with the point thresholds of the backend
   lost_num_match: 10
   min_num_match: 30
   max_num_match: 80
@@ -23,8 +29,8 @@ keyframe:
 
 optimization:
   tracking:
-    mono_point: 50
-    stereo_point: 75
+    mono_point: 12
+    stereo_point: 16
     mono_line: 50
     stereo_line: 75
     rate: 0.5
@@ -34,6 +40,9 @@ optimization:
     mono_line: 50
     stereo_line: 75
     rate: 0.5
+    window: 10     # keyframes of the local map optimization
+    marginalization: 1   # with IMU: prior on the oldest keyframe of the window instead of fixing it
+    imu_refine: 1        # with IMU: estimate gravity and biases again 5 s and 15 s after the initialization (2: + all keyframes)
 
 ros_publisher:
   feature: 1

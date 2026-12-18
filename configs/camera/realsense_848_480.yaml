@@ -4,6 +4,10 @@ image_height: 480
 image_width: 848
 use_imu: 0
 
+# default topics of the ROS 2 node
+left_image_topic: /camera/camera/infra1/image_rect_raw
+right_image_topic: /camera/camera/infra2/image_rect_raw
+
 depth_lower_thr: 0.1
 depth_upper_thr: 10.0
 max_y_diff: 2

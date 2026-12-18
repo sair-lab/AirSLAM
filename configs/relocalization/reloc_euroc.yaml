@@ -2,10 +2,13 @@ min_inlier_num: 45
 pose_refinement: 1 # if true, the localization will be more stable but slower. 
 
 plnet:
+  use_plnet: -1        # keyframes: 1 PLNet (points + lines), 0 SuperPoint (points only), -1 PLNet if TensorRT >= 8.6
   use_superpoint: 0
   max_keypoints: 400
   keypoint_threshold: 0.004
   remove_borders: 4 
+  subpixel: 1          # sub-pixel keypoints
+  native_points: 1     # keypoints at the image size (0: image stretched to 512x512); lines always from 512x512
   line_threshold: 0.8
   line_length_threshold: 50
 
