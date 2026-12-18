@@ -198,15 +198,6 @@ ros2 launch air_slam_ros2 relocalization.launch.py dataset:=euroc map_root:=/pat
 The [config folder](configs) provides the configuration files for the other datasets in the paper. With ROS, every dataset has its own file in the [launch folder](ros1_packages/airslam/launch). With ROS 2, choose it with `dataset:=` (`euroc`, `euroc_dark`, `oivio`, `uma_bumblebee` or `tartanair`). If you want to run AirSLAM with your own dataset, you need to create your own camera file and configuration file, and then a launch file (ROS) or the arguments `config_path:=` and `camera_config_path:=` (ROS 2).
 
 
-## :writing_hand: TODO List
-
-- [x] Initial release. :rocket:
-- [ ] Support more GPUs and development environments
-- [ ] Support SuperGlue as the feature matcher
-- [ ] Optimize the TensorRT acceleration of PLNet
-- [ ] Optimize the evaluation using [PyPose](https://pypose.org/docs/main/metric/)
-
-
 ## :pencil: Citation
 ```bibtex
 @article{xu2024airslam,
