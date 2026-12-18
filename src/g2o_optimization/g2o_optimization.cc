@@ -24,6 +24,7 @@
 #include "g2o_optimization/edge_project_point.h"
 #include "g2o_optimization/edge_project_line.h"
 #include "g2o_optimization/edge_relative_pose.h"
+#include "g2o_optimization/loop_geometry.h"
 #include "g2o_optimization/state_prior.h"
 #include "g2o_optimization/robust_levenberg.h"
 #include "g2o_optimization/vertex_line3d.h"
@@ -37,6 +38,7 @@ const double kInertialInitialDamping = 1.0;
 // With this damping a problem converges in a few iterations; the rest is skipped. Not used without IMU constraints: with
 // the default damping small decreases also occur before the convergence.
 const double kInertialConvergenceGain = 1e-5;
+const double kGlobalConvergenceGain = 1e-6;   // offline optimization of the whole map
 
 // stops optimize() when the error decreases by less than a fraction gain of it (0: never)
 class ConvergenceStop : public g2o::HyperGraphAction{
@@ -1172,7 +1174,7 @@ bool IMUInitialization(MapOfPoses& poses, MapOfVelocity& velocities, Bias& bias,
 
 
 int SolvePnPWithCV(FramePtr frame, std::vector<MappointPtr>& mappoints, 
-    Eigen::Matrix4d& pose, std::vector<int>& inliers){
+    Eigen::Matrix4d& pose, std::vector<int>& inliers, double reprojection_error){
   std::vector<cv::Point3f> object_points;
   std::vector<cv::Point2f> image_points;
   std::vector<int> point_indexes;
@@ -1198,7 +1200,7 @@ int SolvePnPWithCV(FramePtr frame, std::vector<MappointPtr>& mappoints,
 
   try{
     bool ok = cv::solvePnPRansac(object_points, image_points, camera_matrix, dist_coeffs,
-        rotation_vector, translation_vector, false, 100, 20.0, 0.99, cv_inliers);
+        rotation_vector, translation_vector, false, 100, reprojection_error, 0.99, cv_inliers);
     // on failure the output vectors are empty (Rodrigues below would throw) or the inlier set is degenerate
     if(!ok || rotation_vector.empty() || translation_vector.empty() || cv_inliers.rows < 4) return 0;
   }catch(...){
@@ -1520,10 +1522,14 @@ void ValidateIMUInitialization(std::vector<FramePtr>& frames){
 }
 
 void PoseGraphOptimization(MapOfPoses& poses, std::vector<CameraPtr>& camera_list, 
-    VectorOfRelativePoseConstraints& relative_pose_constraints){
+    VectorOfRelativePoseConstraints& relative_pose_constraints, const std::vector<double>& loop_weights, 
+    std::vector<bool>& inlier, std::vector<double>& chi2){
+  inlier.assign(relative_pose_constraints.size(), true);
+  chi2.assign(relative_pose_constraints.size(), 0);
   if(poses.empty() || camera_list.empty() || relative_pose_constraints.empty()){
     return;
   }
+  const double kChi2Threshold = 16.81;   // 6 dof, 1 %
 
   // 1. optimizer
   g2o::SparseOptimizer optimizer;
@@ -1550,21 +1556,45 @@ void PoseGraphOptimization(MapOfPoses& poses, std::vector<CameraPtr>& camera_lis
   // 3. add relative pose constraints
   std::vector<EdgeRelativePose*> relative_pose_edges;
   relative_pose_edges.reserve(relative_pose_constraints.size());
-  Eigen::Matrix<double, 6, 6> information_matrix = Eigen::Matrix<double, 6, 6>::Identity();
-  for(RelativePoseConstraintPtr& rpc : relative_pose_constraints){
+  for(size_t i = 0; i < relative_pose_constraints.size(); i++){
+    RelativePoseConstraintPtr& rpc = relative_pose_constraints[i];
     EdgeRelativePose* e = new EdgeRelativePose();
     e->setVertex(0, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(rpc->id_pose1)));
     e->setVertex(1, dynamic_cast<g2o::OptimizableGraph::Vertex*>(optimizer.vertex(rpc->id_pose2)));
     e->Rc1c2 = rpc->Rc1c2;
     e->tc1c2 = rpc->tc1c2;
-    e->setInformation(information_matrix);
+    e->setInformation(rpc->information);
+    if(loop_weights[i] > 0){
+      // not a redescending kernel: after a long drift a correct loop starts with a very large error
+      g2o::RobustKernelHuber* rk = new g2o::RobustKernelHuber;
+      rk->setDelta(std::sqrt(kChi2Threshold));
+      e->setRobustKernel(rk);
+    }
     optimizer.addEdge(e);
     relative_pose_edges.emplace_back(e);
   }
 
-  // solve 
+  // solve, drop the loops that do not fit, solve again with the weights. With the weights in the first optimization the
+  // odometry would hold back the correction of a long drift, and correct loops would not fit.
   optimizer.initializeOptimization();
-  optimizer.optimize(20);
+  optimizer.optimize(50);
+  for(size_t i = 0; i < relative_pose_edges.size(); i++){
+    EdgeRelativePose* e = relative_pose_edges[i];
+    if(loop_weights[i] > 0){
+      if(e->chi2() > kChi2Threshold){
+        inlier[i] = false;
+        e->setLevel(1);
+      }
+      e->setInformation(relative_pose_constraints[i]->information * loop_weights[i]);
+    }
+    e->setRobustKernel(0);
+  }
+  optimizer.initializeOptimization(0);
+  optimizer.optimize(30);
+  for(size_t i = 0; i < relative_pose_edges.size(); i++){
+    relative_pose_edges[i]->computeError();
+    chi2[i] = relative_pose_edges[i]->chi2() / (loop_weights[i] > 0 ? loop_weights[i] : 1.0);
+  }
 
   // recover optimized data
   for(MapOfPoses::iterator it = poses.begin(); it != poses.end(); ++it){
@@ -1573,10 +1603,9 @@ void PoseGraphOptimization(MapOfPoses& poses, std::vector<CameraPtr>& camera_lis
     it->second.p = SE3quat.translation();
     it->second.R = SE3quat.rotation().toRotationMatrix();
   }
-  return;
 }
 
-void GlobalBA(MapPtr _map, const OptimizationConfig& cfg, bool point_outlier_rejection, 
+bool GlobalBA(MapPtr _map, const OptimizationConfig& cfg, bool point_outlier_rejection, 
     bool line_outlier_rejection, int first_iterations, int second_iterations){
   std::map<int, MappointPtr>& mappoints = _map->GetAllMappoints();
   std::map<int, MaplinePtr>& maplines = _map->GetAllMaplines();
@@ -1890,8 +1919,40 @@ void GlobalBA(MapPtr _map, const OptimizationConfig& cfg, bool point_outlier_rej
   }
 
 
-  // solve 
+  // A map that falls apart (wrong associations, too few observations) is worse than the one before the optimization. Large
+  // corrections at a few keyframes are normal: the tracking was weak there.
+  std::function<bool()> result_is_plausible = [&](){
+    Eigen::Matrix4d last_old = Eigen::Matrix4d::Identity(), last_new = Eigen::Matrix4d::Identity();
+    double length_old = 0, length_new = 0;
+    int num_motions = 0, num_changed = 0;
+    for(auto it = keyframes.begin(); it != keyframes.end(); it++){
+      const g2o::SE3Quat Tcw = static_cast<VertexVIPose*>(optimizer.vertex(it->first))->estimate().Tcw;
+      const Eigen::Matrix4d pose_new = Tcw.inverse().to_homogeneous_matrix();
+      const Eigen::Matrix4d pose_old = it->second->GetPose();
+      if(!pose_new.allFinite()) return false;
+      if(it != keyframes.begin()){
+        const RelativePose T_old = RelativePoseOf(last_old, pose_old), T_new = RelativePoseOf(last_new, pose_new);
+        num_motions++;
+        num_changed += (T_new.t - T_old.t).norm() > 0.1 + 0.5 * T_old.t.norm() || 
+            Eigen::AngleAxisd(T_old.R.transpose() * T_new.R).angle() > 0.1;
+        length_old += T_old.t.norm();
+        length_new += T_new.t.norm();
+      }
+      last_old = pose_old;
+      last_new = pose_new;
+    }
+    const bool plausible = num_changed <= 1 + 0.03 * num_motions && length_new < 1.1 * length_old + 1.0;
+    std::cout << "Global optimization: " << num_changed << " of " << num_motions << " keyframe motions changed a lot, length " 
+        << length_old << " -> " << length_new << " m" << (plausible ? "" : ", rejected") << std::endl;
+    return plausible;
+  };
+
+  // solve. With the default initial damping the long-wavelength errors of the trajectory are hardly corrected, see
+  // kInertialInitialDamping.
+  solver->setUserLambdaInit(kInertialInitialDamping);
+  ConvergenceStop convergence_stop(optimizer, kGlobalConvergenceGain);
   optimizer.initializeOptimization();
+  convergence_stop.Reset();
   optimizer.optimize(first_iterations);
 
   if(point_outlier_rejection)
@@ -1935,7 +1996,9 @@ void GlobalBA(MapPtr _map, const OptimizationConfig& cfg, bool point_outlier_rej
   if(second_iterations > 0){
     // optimize again without the outliers
     optimizer.initializeOptimization(0);
+    convergence_stop.Reset();
     optimizer.optimize(second_iterations);
+    if(!result_is_plausible()) return false;
 
     // check outlier observations   
     std::vector<std::pair<FramePtr, MappointPtr>> mappoint_outliers;
@@ -2055,5 +2118,5 @@ void GlobalBA(MapPtr _map, const OptimizationConfig& cfg, bool point_outlier_rej
       mpl->SetEndpointsValidStatus(_map->UppdateMapline(mpl));
     }
   }
-
+  return true;
 }

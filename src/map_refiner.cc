@@ -21,6 +21,19 @@
 #include "timer.h"
 // #include "debug.h"
 
+namespace{
+
+const int kMinLoopInliers = 50;
+const int kMinConfirmingInliers = 30;      // to confirm a single loop with the keyframes next to it
+const int kNumConfirmingFrames = 3;        // on each side of the query frame
+const double kLoopRotationError = 0.2 * M_PI / 180;   // rad
+const double kLoopTranslationError = 0.02;            // m
+const double kMaxRelativeDrift = 0.05;     // loops that need a larger drift (beyond 1 m) are wrong
+const double kMaxOdometryError = 0.3;      // chi2 / dof after the pose graph optimization, below 0.1 with correct loops
+const double kLoopNeighborhood = 20;       // m, loops closer than this are compared with each other
+
+}  // namespace
+
 MapRefiner::MapRefiner(){
 }
 
@@ -42,8 +55,6 @@ void MapRefiner::LoadMap(const std::string& map_root){
   boost::archive::binary_iarchive ia(ifs);
   ia >> _map;
 
-  _map->SetIMUInit(false);
-
   _map->SetRosPublisher(_ros_publisher);
   _camera = _map->GetCameraPtr();
   _map_ready = true;
@@ -64,6 +75,8 @@ void MapRefiner::UpdateCovisibilityGraph(){
 
 int MapRefiner::LoopDetection(){
   Eigen::Vector3d last_position, current_position;
+  Eigen::Matrix3d last_rotation = Eigen::Matrix3d::Identity();
+  double odometry_rotation = 0;
   int num_frame = 0;
   _map_mutex.lock();
   for(const auto& kv : _map->_keyframes){
@@ -79,6 +92,10 @@ int MapRefiner::LoopDetection(){
       last_position = current_position;
       num_frame++;
     }
+    const Eigen::Matrix3d Rwc = frame->GetPose().block<3, 3>(0, 0);
+    if(num_frame > 1) odometry_rotation += Eigen::AngleAxisd(last_rotation.transpose() * Rwc).angle();
+    last_rotation = Rwc;
+    travelled[kv.first] = std::make_pair(odometry_length, odometry_rotation);
 
     DBoW2::WordIdToFeatures word_features; 
     DBoW2::BowVector bow_vector;
@@ -88,6 +105,7 @@ int MapRefiner::LoopDetection(){
     LoopDetection(frame, word_features, bow_vector);
     _database->AddFrame(frame, word_features, bow_vector);
   }
+  SelectConsistentLoops();
   _map_mutex.unlock();
   return loop_frame_pairs.size();
 }
@@ -234,17 +252,24 @@ void MapRefiner::LoopDetection(FramePtr frame, DBoW2::WordIdToFeatures& word_fea
   }
 }
 
-void MapRefiner::RelativatePoseEstimation(FramePtr frame, DBoW2::WordIdToFeatures& word_features, 
-    FramePtr loop_frame, std::vector<cv::DMatch>& loop_matches, std::map<FramePtr, LoopGroupCandidate>& group_candidates){
+bool MapRefiner::EstimateLoopPose(FramePtr frame, FramePtr loop_frame, const std::vector<cv::DMatch>& loop_matches, 
+    int min_inliers, LoopFramePair& loop_frame_pair, std::vector<MappointPtr>& matched_mappoints, 
+    std::vector<bool>& outlier_mappoints){
   int frame_id = frame->GetFrameId();
 
-  std::vector<MappointPtr> matched_mappoints(frame->FeatureNum(), nullptr);
+  matched_mappoints.assign(frame->FeatureNum(), nullptr);
   for(const auto& match : loop_matches){
     MappointPtr mpt = loop_frame->GetMappoint(match.trainIdx);
     matched_mappoints[match.queryIdx] = mpt;
   }
 
-  // initial pose estimation
+  // initial pose from the matches alone: the pose of the query frame has drifted since the loop frame
+  Eigen::Matrix4d Twq_initial = Eigen::Matrix4d::Identity();
+  std::vector<int> pnp_inliers;
+  const double pnp_threshold = std::sqrt(_configs.map_optimization_config.mono_point);
+  if(SolvePnPWithCV(frame, matched_mappoints, Twq_initial, pnp_inliers, pnp_threshold) < min_inliers) return false;
+
+  // pose estimation
   MapOfPoses poses;
   MapOfPoints3d points;
   MapOfLine3d lines;
@@ -260,6 +285,8 @@ void MapRefiner::RelativatePoseEstimation(FramePtr frame, DBoW2::WordIdToFeature
 
   camera_list.emplace_back(_camera);
   AddFrameVertex(frame, poses, 0, false);
+  poses.begin()->second.R = Twq_initial.block<3, 3>(0, 0);
+  poses.begin()->second.p = Twq_initial.block<3, 1>(0, 3);
 
   std::vector<size_t> mono_indexes;
   std::vector<size_t> stereo_indexes;
@@ -298,16 +325,15 @@ void MapRefiner::RelativatePoseEstimation(FramePtr frame, DBoW2::WordIdToFeature
       mono_indexes.push_back(keypoint_idx);
     }
   }
-  if(points.size() < 50) return;
-
+  if(points.size() < min_inliers) return false;
 
   int num_inliers = FrameOptimization(poses, points, lines, velocities, biases, camera_list, 
     mono_point_constraints, stereo_point_constraints, mono_line_constraints, stereo_line_constraints,
     imu_constraints, Rwg, _configs.map_optimization_config);
 
-  if(num_inliers < 50) return;
+  if(num_inliers < min_inliers) return false;
 
-  std::vector<bool> outlier_mappoints(frame->FeatureNum(), false);
+  outlier_mappoints.assign(frame->FeatureNum(), false);
   for(size_t i = 0; i < mono_point_constraints.size(); i++){
     if(!mono_point_constraints[i]->inlier){
       outlier_mappoints[mono_indexes[i]] = true;
@@ -319,18 +345,43 @@ void MapRefiner::RelativatePoseEstimation(FramePtr frame, DBoW2::WordIdToFeature
     }
   }
 
+  // relative pose with its uncertainty
+  loop_frame_pair.query_frame = frame;
+  loop_frame_pair.loop_frame = loop_frame;
+  Eigen::Matrix4d Twq = Eigen::Matrix4d::Identity();
+  Twq.block<3, 3>(0, 0) = poses.begin()->second.R;
+  Twq.block<3, 1>(0, 3) = poses.begin()->second.p;
+  std::vector<MappointPtr> inlier_mappoints = matched_mappoints;
+  for(size_t i = 0; i < inlier_mappoints.size(); i++){
+    if(outlier_mappoints[i]) inlier_mappoints[i] = nullptr;
+  }
+  loop_frame_pair.Tlq = RelativePoseOf(loop_frame->GetPose(), Twq);
+  if(!ReprojectionCovariance(frame, Twq, loop_frame->GetPose(), _camera, inlier_mappoints, _map->_keyframes, 
+      loop_frame_pair.Tlq.covariance)) return false;
+  // errors that all matches share: calibration, shape of the map
+  loop_frame_pair.Tlq.covariance.diagonal().head<3>().array() += kLoopRotationError * kLoopRotationError;
+  loop_frame_pair.Tlq.covariance.diagonal().tail<3>().array() += kLoopTranslationError * kLoopTranslationError;
+  return true;
+}
+
+void MapRefiner::RelativatePoseEstimation(FramePtr frame, DBoW2::WordIdToFeatures& word_features, 
+    FramePtr loop_frame, std::vector<cv::DMatch>& loop_matches, std::map<FramePtr, LoopGroupCandidate>& group_candidates){
+  LoopFramePair loop_frame_pair;
+  std::vector<MappointPtr> matched_mappoints;
+  std::vector<bool> outlier_mappoints;
+  if(!EstimateLoopPose(frame, loop_frame, loop_matches, kMinLoopInliers, loop_frame_pair, matched_mappoints, 
+      outlier_mappoints)) return;
+
   // find more matches
   int loop_frame_id = loop_frame->GetFrameId();
   std::set<FramePtr> loop_group_frames = group_candidates[loop_frame].group_frames;
   loop_group_frames.erase(loop_frame);
 
-  Eigen::Matrix3d Rwq = poses.begin()->second.R;
-  Eigen::Vector3d twq = poses.begin()->second.p;
-  Eigen::Matrix4d Twl = loop_frame->GetPose();
-  Eigen::Matrix3d Rwl = Twl.block<3, 3>(0, 0);
-  Eigen::Vector3d twl = Twl.block<3, 1>(0, 3);
-  Eigen::Matrix3d Rlq = Rwl.transpose() * Rwq;
-  Eigen::Vector3d tlq = Rwl.transpose() * (twq - twl);
+  const Eigen::Matrix3d& Rlq = loop_frame_pair.Tlq.R;
+  const Eigen::Vector3d& tlq = loop_frame_pair.Tlq.t;
+  const Eigen::Matrix4d& Twl = loop_frame->GetPose();
+  const Eigen::Matrix3d Rwq = Twl.block<3, 3>(0, 0) * Rlq;
+  const Eigen::Vector3d twq = Twl.block<3, 3>(0, 0) * tlq + Twl.block<3, 1>(0, 3);
   Eigen::Matrix3d tx;
   tx << 0, -tlq(2), tlq(1), tlq(2), 0, -tlq(0), -tlq(1), tlq(0), 0;
 
@@ -428,10 +479,8 @@ void MapRefiner::RelativatePoseEstimation(FramePtr frame, DBoW2::WordIdToFeature
           is_good_match = check_epipolar(p_on_query_frame.head<2>(), p_on_loop_frame.head<2>());
         }
 
-        if(is_good_match){
-          mpt->AddObverser(frame_id, idx);
-          _map->TriangulateMappoint(mpt);
-        }else{ // find match from other frames in the loop group
+        // a good match stays in matched_mappoints: the point is triangulated when the loop is merged
+        if(!is_good_match){ // find match from other frames in the loop group
           MappointPtr match_mpt = find_more_matches_in_group(idx, word_id);
           matched_mappoints[idx] = match_mpt;
         }
@@ -441,30 +490,130 @@ void MapRefiner::RelativatePoseEstimation(FramePtr frame, DBoW2::WordIdToFeature
   //*/
 
 
-  // merge mappoints
-  // save loop results
-  LoopFramePair loop_frame_pair;
-  loop_frame_pair.query_frame = frame;
-  loop_frame_pair.loop_frame = loop_frame;
-  loop_frame_pair.Rlq = Rlq;
-  loop_frame_pair.tlq = tlq;
-  loop_frame_pairs.emplace_back(loop_frame_pair);
-
+  // the map is not changed before all loops are checked, see MergeMap
   for(size_t i = 0; i < matched_mappoints.size(); i++){
-    if(!matched_mappoints[i]) continue;
-    MappointPtr mpt_on_query_frame = frame->GetMappoint(i);
-    if(!mpt_on_query_frame){
-      mpt_on_query_frame = matched_mappoints[i];
-      frame->InsertMappoint(i, mpt_on_query_frame);
-      _map->InsertMappoint(mpt_on_query_frame);
-    }
-    merged_mappoints[mpt_on_query_frame].insert(matched_mappoints[i]);
+    if(matched_mappoints[i]) loop_frame_pair.matches.emplace_back(i, matched_mappoints[i]);
   }
+  loop_frame_pairs.emplace_back(loop_frame_pair);
 }
 
+RelativePose MapRefiner::OdometryBetween(FramePtr f1, FramePtr f2, double& length){
+  RelativePose T12 = RelativePoseOf(f1->GetPose(), f2->GetPose());
+  const std::pair<double, double>& s1 = travelled[f1->GetFrameId()];
+  const std::pair<double, double>& s2 = travelled[f2->GetFrameId()];
+  length = std::abs(s2.first - s1.first);
+  T12.covariance = OdometryDriftCovariance(length, std::abs(s2.second - s1.second), _map->IMUInit());
+  return T12;
+}
+
+bool MapRefiner::CompareLoops(const LoopFramePair& loop1, const LoopFramePair& loop2, bool& consistent){
+  // loop 1 + motion between the query frames = motion between the loop frames + loop 2
+  double query_length, loop_length;
+  const RelativePose T_query = OdometryBetween(loop1.query_frame, loop2.query_frame, query_length);
+  const RelativePose T_loop = OdometryBetween(loop1.loop_frame, loop2.loop_frame, loop_length);
+  if(query_length + loop_length > kLoopNeighborhood) return false;
+
+  const RelativePose a = Compose(loop1.Tlq, T_query), b = Compose(T_loop, loop2.Tlq);
+  Eigen::Vector3d rotation_error;
+  SO3Log(a.R * b.R.transpose(), rotation_error);
+  Vector6d error;
+  error << rotation_error, b.t - a.t;
+  const Matrix6d covariance = a.covariance + b.covariance;
+  consistent = error.dot(covariance.ldlt().solve(error)) < 16.81;   // chi2, 6 dof, 1 %
+  return true;
+}
+
+bool MapRefiner::ConfirmLoop(const LoopFramePair& loop){
+  std::vector<FramePtr> neighbors;
+  auto it = _map->_keyframes.find(loop.query_frame->GetFrameId());
+  auto next = it, last = it;
+  for(int i = 0; i < kNumConfirmingFrames; i++){
+    if(next != _map->_keyframes.end() && ++next != _map->_keyframes.end()) neighbors.push_back(next->second);
+    if(last != _map->_keyframes.begin()) neighbors.push_back((--last)->second);
+  }
+  for(FramePtr neighbor : neighbors){
+    if(neighbor == loop.loop_frame) continue;
+    std::vector<cv::DMatch> matches;
+    _point_matcher->MatchingPoints(neighbor->GetAllFeatures(), loop.loop_frame->GetAllFeatures(), matches, true);
+    LoopFramePair neighbor_loop;
+    std::vector<MappointPtr> matched_mappoints;
+    std::vector<bool> outlier_mappoints;
+    bool consistent;
+    if(EstimateLoopPose(neighbor, loop.loop_frame, matches, kMinConfirmingInliers, neighbor_loop, matched_mappoints, outlier_mappoints) 
+        && CompareLoops(loop, neighbor_loop, consistent) && consistent) return true;
+  }
+  return false;
+}
+
+void MapRefiner::SelectConsistentLoops(){
+  const size_t num_loops = loop_frame_pairs.size();
+  std::vector<bool> keep(num_loops, true);
+  // 1. the loop must be possible with the drift since the loop frame
+  int num_implausible = 0;
+  for(size_t i = 0; i < num_loops; i++){
+    const LoopFramePair& loop = loop_frame_pairs[i];
+    double length;
+    const RelativePose T = OdometryBetween(loop.loop_frame, loop.query_frame, length);
+    if((T.t - loop.Tlq.t).norm() > 1.0 + kMaxRelativeDrift * length){
+      keep[i] = false;
+      num_implausible++;
+    }
+  }
+
+  // 2. loops close to each other must agree: loop i + motion of the query frames = motion of the loop frames + loop j
+  std::vector<std::vector<size_t>> supports(num_loops), conflicts(num_loops);
+  for(size_t i = 0; i < num_loops; i++){
+    for(size_t j = i + 1; j < num_loops; j++){
+      if(!keep[i] || !keep[j]) continue;
+      bool consistent;
+      if(!CompareLoops(loop_frame_pairs[i], loop_frame_pairs[j], consistent)) continue;
+      std::vector<std::vector<size_t>>& list = consistent ? supports : conflicts;
+      list[i].push_back(j);
+      list[j].push_back(i);
+    }
+  }
+  // remove the loop with the largest majority against it until none is left
+  int num_inconsistent = 0;
+  while(true){
+    int worst_score = 0, worst = -1;
+    for(size_t i = 0; i < num_loops; i++){
+      if(!keep[i]) continue;
+      int score = 0;
+      for(size_t j : conflicts[i]) score += keep[j];
+      for(size_t j : supports[i]) score -= keep[j];
+      if(score > worst_score){
+        worst_score = score;
+        worst = i;
+      }
+    }
+    if(worst < 0) break;
+    keep[worst] = false;
+    num_inconsistent++;
+  }
+
+  std::vector<LoopFramePair> kept_loops;
+  for(size_t i = 0; i < num_loops; i++){
+    if(!keep[i]) continue;
+    loop_frame_pairs[i].num_supports = 0;
+    for(size_t j : supports[i]) loop_frame_pairs[i].num_supports += keep[j];
+    kept_loops.push_back(loop_frame_pairs[i]);
+  }
+  // 3. a loop without support of other loops must be confirmed by the keyframes next to the query frame
+  int num_unconfirmed = 0;
+  loop_frame_pairs.clear();
+  for(const LoopFramePair& loop : kept_loops){
+    if(loop.num_supports > 0 || ConfirmLoop(loop)){
+      loop_frame_pairs.push_back(loop);
+    }else{
+      num_unconfirmed++;
+    }
+  }
+  std::cout << "Loops: " << num_loops << " found, " << num_implausible << " contradict the odometry, " 
+      << num_inconsistent << " contradict other loops, " << num_unconfirmed << " not confirmed" << std::endl;
+}
 
 void MapRefiner::PoseGraphRefinement(){
-  if(_map->_mappoints.size() < 80000) return; // only for large map
+  if(loop_frame_pairs.empty()) return;
 
   _map_mutex.lock();
   // 1. add frame vertexes and constraints between adjacent frames
@@ -485,24 +634,36 @@ void MapRefiner::PoseGraphRefinement(){
     bool fix_this_frame = (frame_id == first_frame_id);
     AddFrameVertex(frame, poses, 0, fix_this_frame);
 
-    Eigen::Matrix4d Twc1 = frame->GetPose();
-    Eigen::Matrix4d Twc2 = it_next_frame->second->GetPose();
-    Eigen::Matrix3d Rwc1 = Twc1.block<3, 3>(0, 0);
-    Eigen::Vector3d twc1 = Twc1.block<3, 1>(0, 3);
-    Eigen::Matrix3d Rwc2 = Twc2.block<3, 3>(0, 0);
-    Eigen::Vector3d twc2 = Twc2.block<3, 1>(0, 3);
-    Eigen::Matrix3d Rc1c2 = Rwc1.transpose() * Rwc2;
-    Eigen::Vector3d tc1c2 = Rwc1.transpose() * (twc2 - twc1);
+    // Uncertainty of the motion: from the image, so that the loop corrections go to the weakly observed parts
+    FramePtr next_frame = it_next_frame->second;
+    RelativePose T12 = RelativePoseOf(frame->GetPose(), next_frame->GetPose());
+    const double angle = Eigen::AngleAxisd(T12.R).angle();
+    const bool observed = ReprojectionCovariance(next_frame, next_frame->GetPose(), frame->GetPose(), _camera, 
+        next_frame->GetAllMappoints(), _map->_keyframes, T12.covariance);
+    // motion that the images do not determine
+    double rotation_sigma = 0.02 + 0.1 * angle, translation_sigma = 0.05 + 0.2 * T12.t.norm();
+    if(_map->IMUInit() && next_frame->GetIMUPreinteration()->Valid()){
+      const double dt = next_frame->GetTimestamp() - frame->GetTimestamp();
+      rotation_sigma = (0.02 * std::sqrt(dt) + 0.01 * dt) * M_PI / 180;   // noise and bias of the gyroscope
+      translation_sigma = 0.01 + 0.05 * T12.t.norm();
+    }
+    Matrix6d prior_information = Matrix6d::Zero();
+    prior_information.diagonal().head<3>().setConstant(1.0 / std::pow(rotation_sigma, 2));
+    prior_information.diagonal().tail<3>().setConstant(1.0 / std::pow(translation_sigma, 2));
+    Matrix6d information = prior_information;
+    if(observed) information += (T12.covariance + OdometryDriftCovariance(T12.t.norm(), angle, _map->IMUInit())).inverse();
 
     RelativePoseConstraintPtr rpc = std::shared_ptr<RelativePoseConstraint>(new RelativePoseConstraint());
     rpc->id_pose1 = frame_id;
     rpc->id_pose2 = it_next_frame->first;
     rpc->id_camera1 = 0;
     rpc->id_camera2 = 0;
-    rpc->Rc1c2 = Rc1c2;
-    rpc->tc1c2 = tc1c2;
+    rpc->Rc1c2 = T12.R;
+    rpc->tc1c2 = T12.t;
+    rpc->information = information;
     relative_pose_constraints.push_back(rpc);
   }
+  const size_t num_odometry_constraints = relative_pose_constraints.size();
   AddFrameVertex(it_frame->second, poses, 0, 0);
 
   // 2. add loop constraints
@@ -512,12 +673,36 @@ void MapRefiner::PoseGraphRefinement(){
     rpc->id_pose2 = loop_frame_pair.query_frame->GetFrameId();
     rpc->id_camera1 = 0;
     rpc->id_camera2 = 0;
-    rpc->Rc1c2 = loop_frame_pair.Rlq;
-    rpc->tc1c2 = loop_frame_pair.tlq;
+    rpc->Rc1c2 = loop_frame_pair.Tlq.R;
+    rpc->tc1c2 = loop_frame_pair.Tlq.t;
+    rpc->information = loop_frame_pair.Tlq.covariance.inverse();
     relative_pose_constraints.push_back(rpc);
   }
 
-  PoseGraphOptimization(poses, camera_list, relative_pose_constraints);
+  // the loops of one place share most of their errors: together they count as one
+  std::vector<double> loop_weights(num_odometry_constraints, 0);
+  for(const LoopFramePair& loop_frame_pair : loop_frame_pairs) loop_weights.push_back(1.0 / (1 + loop_frame_pair.num_supports));
+  std::vector<bool> inlier;
+  std::vector<double> chi2;
+  PoseGraphOptimization(poses, camera_list, relative_pose_constraints, loop_weights, inlier, chi2);
+
+  // 3. check the result
+  double odometry_chi2 = 0;
+  for(size_t i = 0; i < num_odometry_constraints; i++) odometry_chi2 += chi2[i];
+  std::vector<LoopFramePair> inlier_loops;
+  for(size_t i = 0; i < loop_frame_pairs.size(); i++){
+    if(inlier[num_odometry_constraints + i]) inlier_loops.push_back(loop_frame_pairs[i]);
+  }
+  odometry_chi2 /= 6 * num_odometry_constraints;
+  std::cout << "Pose graph: " << inlier_loops.size() << " of " << loop_frame_pairs.size() << " loops kept, error of the odometry " 
+      << odometry_chi2 << std::endl;
+  loop_frame_pairs.swap(inlier_loops);
+  if(!(odometry_chi2 < kMaxOdometryError)){
+    std::cout << "Pose graph rejected: the loops contradict the odometry" << std::endl;
+    loop_frame_pairs.clear();
+    _map_mutex.unlock();
+    return;
+  }
 
   std::map<int, int> frame_id_to_matrix_idx;
   std::vector<Eigen::Matrix3d> mpt_tr;
@@ -543,6 +728,7 @@ void MapRefiner::PoseGraphRefinement(){
     mpt_tr.emplace_back(tr);
     mpt_tt.emplace_back(tt);
     frame->SetPose(pose_eigen);
+    if(_map->IMUInit()) frame->SetVelocaity(tr * frame->GetVelocity());
   }
 
   // update mappoint position
@@ -598,9 +784,21 @@ void MapRefiner::PoseGraphRefinement(){
 
 void MapRefiner::MergeMap(){
   _map_mutex.lock();
+  for(const LoopFramePair& loop : loop_frame_pairs){
+    for(const auto& match : loop.matches){
+      MappointPtr mpt_on_query_frame = loop.query_frame->GetMappoint(match.first);
+      if(!mpt_on_query_frame){
+        if(match.second->GetAllObversers().count(loop.query_frame->GetFrameId())) continue;
+        mpt_on_query_frame = match.second;
+        loop.query_frame->InsertMappoint(match.first, mpt_on_query_frame);
+        mpt_on_query_frame->AddObverser(loop.query_frame->GetFrameId(), match.first);
+      }
+      merged_mappoints[mpt_on_query_frame].insert(match.second);
+    }
+  }
   MergeMappoints();
   merged_mappoints.clear();
-  GlobalBA(_map, _configs.map_optimization_config, true, true, 10, 10);
+  merging_failed = !GlobalBA(_map, _configs.map_optimization_config, true, true, 10, 10);
   MergeMaplines();
   // GlobalBA(_map, _configs.map_optimization_config, false, true, 10, 10);
   _map_mutex.unlock();
@@ -1018,6 +1216,7 @@ void MapRefiner::SaveTrajectory(std::string save_path){
 }
 
 void MapRefiner::GlobalMapOptimization(){
+  if(merging_failed) return;   // the same wrong associations would spoil the map here
   _map_mutex.lock();
   GlobalBA(_map, _configs.map_optimization_config, true, true, 50, 40);
   _map_mutex.unlock();

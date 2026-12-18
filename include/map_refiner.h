@@ -18,6 +18,7 @@
 #include "map.h"
 #include "ros_publisher.h"
 #include "g2o_optimization/types.h"
+#include "g2o_optimization/loop_geometry.h"
 #include "bow/database.h"
 
 struct LoopGroupCandidate{
@@ -32,8 +33,9 @@ struct LoopFramePair{
 
   FramePtr query_frame;
   FramePtr loop_frame;
-  Eigen::Matrix3d Rlq;
-  Eigen::Vector3d tlq;
+  RelativePose Tlq;                                  // pose of the query frame in the loop frame
+  int num_supports = 0;                              // loops close to this one that agree with it
+  std::vector<std::pair<int, MappointPtr>> matches;  // keypoint of the query frame, map point of the loop frames
 };
 
 
@@ -51,9 +53,18 @@ public:
 
   int LoopDetection();
   void LoopDetection(FramePtr frame, DBoW2::WordIdToFeatures& word_features, DBoW2::BowVector& bow_vector);
+  // pose of the query frame from its matches with the map points of the loop frame
+  bool EstimateLoopPose(FramePtr frame, FramePtr loop_frame, const std::vector<cv::DMatch>& loop_matches, int min_inliers, 
+      LoopFramePair& loop_frame_pair, std::vector<MappointPtr>& matched_mappoints, std::vector<bool>& outlier_mappoints);
   void RelativatePoseEstimation(FramePtr frame, DBoW2::WordIdToFeatures& word_features, 
       FramePtr loop_frame, std::vector<cv::DMatch>& loop_matches, std::map<FramePtr, LoopGroupCandidate>& group_candidates);
 
+  RelativePose OdometryBetween(FramePtr f1, FramePtr f2, double& length);
+  // false: too far from each other to be compared
+  bool CompareLoops(const LoopFramePair& loop1, const LoopFramePair& loop2, bool& consistent);
+  bool ConfirmLoop(const LoopFramePair& loop);
+  // removes the loops that contradict the odometry or the other loops of the same place
+  void SelectConsistentLoops();
   void PoseGraphRefinement();
 
   void MergeMap();
@@ -79,8 +90,10 @@ public:
 private:
   // tmp
   double odometry_length;
+  std::map<int, std::pair<double, double>> travelled;   // keyframe id -> length (m) and rotation (rad) of the trajectory
   std::vector<LoopFramePair> loop_frame_pairs;
   std::map<MappointPtr, std::set<MappointPtr>> merged_mappoints;
+  bool merging_failed = false;   // the global optimization after the merging was rejected
 
 
 private:

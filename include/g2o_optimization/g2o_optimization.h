@@ -31,7 +31,8 @@ int FrameOptimization(MapOfPoses& poses, MapOfPoints3d& points, MapOfLine3d& lin
 bool IMUInitialization(MapOfPoses& poses, MapOfVelocity& velocities, Bias& bias, std::vector<CameraPtr>& camera_list,
     VectorOfIMUConstraints& imu_constraints, Eigen::Matrix3d& Rwg, double gyr_prior_info = 1e2, double acc_prior_info = 1e5);
 
-int SolvePnPWithCV(FramePtr frame, std::vector<MappointPtr>& mappoints, Eigen::Matrix4d& pose, std::vector<int>& inliers);
+int SolvePnPWithCV(FramePtr frame, std::vector<MappointPtr>& mappoints, Eigen::Matrix4d& pose, std::vector<int>& inliers,
+    double reprojection_error = 20.0);
 
 // frames: [n, n-1, n-2....]
 bool ComputeGyrBias(std::vector<FramePtr>& frames, Eigen::Vector3d& dbg);
@@ -47,8 +48,13 @@ void ValidateIMUInitialization(std::vector<FramePtr>& frames);
 
 
 // for offline map refinement
-void PoseGraphOptimization(MapOfPoses& poses, std::vector<CameraPtr>& camera_list, VectorOfRelativePoseConstraints& relative_pose_constraints);
-void GlobalBA(MapPtr _map, const OptimizationConfig& cfg, bool point_outlier_rejection, 
+// loop_weights[i]: 0 for the constraints of the odometry, else the weight of a loop. The first optimization has robust kernels
+// on the loops and no weights; loops with an error too large for their information are dropped. The second one uses the weights.
+// inlier: constraints kept. chi2: error of each constraint after the optimization (without the weight).
+void PoseGraphOptimization(MapOfPoses& poses, std::vector<CameraPtr>& camera_list, VectorOfRelativePoseConstraints& relative_pose_constraints,
+    const std::vector<double>& loop_weights, std::vector<bool>& inlier, std::vector<double>& chi2);
+// returns false and leaves the map unchanged if the result is not plausible
+bool GlobalBA(MapPtr _map, const OptimizationConfig& cfg, bool point_outlier_rejection, 
     bool line_outlier_rejection, int first_iterations, int second_iterations);
 
 #endif  // G2O_OPTIMIZATION_H_
