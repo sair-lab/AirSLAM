@@ -12,4 +12,6 @@ model/*
 weights/*
 debug/*
 *.so
-*/__pycache__/*
+__pycache__/
+install/
+log/

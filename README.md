@@ -39,6 +39,7 @@ challenges. Our system adopts a hybrid approach that combines deep learning tech
 
 
 ## :eyes: Updates
+* [2026.12] Upgraded version: ROS 2 support, TensorRT 10 support, PLNet as a single TensorRT engine, sub-pixel keypoints, a marginalization prior in the local optimization, and more reliable loop closing and global optimization.
 * [2025.01] The paper [AirSLAM](https://arxiv.org/pdf/2408.03520) was officially accepted to IEEE Transactions on Robotics (TRO).
 * [2025.01] We release the training code for PLNet. The Python code for PLNet can now be found [here](https://github.com/sair-lab/PLNet).
 * [2024.08] We release the code and paper for AirSLAM.
@@ -50,12 +51,12 @@ challenges. Our system adopts a hybrid approach that combines deep learning tech
 ### Dependencies
 * OpenCV 4.2
 * Eigen 3
-* Ceres 2.0.0
+* yaml-cpp, gflags, glog
 * G2O (tag:20230223_git)
-* TensorRT 8.6.1.6
+* TensorRT 8.6.1.6 (TensorRT 10 also works; PLNet needs at least 8.6, SuperPoint is used instead with older versions)
 * CUDA 12.1
 * python
-* ROS noetic
+* ROS noetic or ROS 2 humble
 * Boost
 
 ### Docker (Recommend)
@@ -65,7 +66,7 @@ docker run -it --env DISPLAY=$DISPLAY --volume /tmp/.X11-unix:/tmp/.X11-unix --p
 ```
 
 ### Jetson
-Due to ROS dependencies and certain operators used in PLNet, deploying AirSLAM on the Jetson platform requires a rather involved process. [This blog](https://blog.csdn.net/weixin_47586484/article/details/154980365?spm=1001.2014.3001.5502) provides a useful reference for that deployment.
+Due to ROS dependencies, deploying AirSLAM on the Jetson platform requires a rather involved process. [This blog](https://blog.csdn.net/weixin_47586484/article/details/154980365?spm=1001.2014.3001.5502) provides a useful reference for that deployment. It was written for the earlier version, in which PLNet was split into two engines and needed a hand-written operator; now PLNet is a single ONNX model that TensorRT (>= 8.6) runs with its own operators and plugins.
 
 
 ## :book: Data
@@ -92,7 +93,23 @@ dataroot
 After the map is built, the relocalization requires only monocular images. Therefore, you only need to place the query images in a folder.
 
 
+## :file_folder: Code Structure
+```
+AirSLAM
+├── core                     # SLAM system, independent of ROS
+├── ros1_packages/airslam    # ROS package air_slam: nodes, launch files, RViz configs
+├── ros2_packages/airslam    # ROS 2 package air_slam_ros2: nodes, launch files, RViz configs
+├── configs                  # algorithm and camera configs, used by both
+├── output                   # ONNX models, the TensorRT engines are saved here
+├── scripts
+└── voc                      # vocabulary for loop closing and relocalization
+```
+
+
 ## :computer: Build
+The repository can be placed in a ROS or in a ROS 2 workspace. The package of the other ROS version is skipped automatically.
+
+### ROS
 ```
     cd ~/catkin_ws/src
     git clone https://github.com/sair-lab/AirSLAM.git
@@ -101,15 +118,26 @@ After the map is built, the relocalization requires only monocular images. There
     source ~/catkin_ws/devel/setup.bash
 ```
 
+### ROS 2
+```
+    cd ~/ros2_ws/src
+    git clone https://github.com/sair-lab/AirSLAM.git
+    cd ../
+    rosdep install --from-paths src --ignore-src -y
+    colcon build
+    source ~/ros2_ws/install/setup.bash
+```
+
 ## :running: Run 
 
-The launch files for VO/VIO, map optimization, and relocalization are placed in [VO folder](launch/visual_odometry), [MR folder](launch/map_refinement), and [Reloc folder](launch/relocalization), respectively. Before running them, you need to modify the corresponding configurations according to your data path and the desired map-saving path. The following is an example of mapping, optimization, and relocalization with the EuRoC dataset.  
+### ROS
+The launch files for VO/VIO, map optimization, and relocalization are placed in [VO folder](ros1_packages/airslam/launch/visual_odometry), [MR folder](ros1_packages/airslam/launch/map_refinement), and [Reloc folder](ros1_packages/airslam/launch/relocalization), respectively. Before running them, you need to modify the corresponding configurations according to your data path and the desired map-saving path. The following is an example of mapping, optimization, and relocalization with the EuRoC dataset.  
 
 
-### Mapping
-**1**: Change "dataroot" in [VO launch file](launch/visual_odometry/vo_euroc.launch) to your own data path. For the EuRoC dataset, "mav0" needs to be included in the path.
+#### Mapping
+**1**: Change "dataroot" in [VO launch file](ros1_packages/airslam/launch/visual_odometry/vo_euroc.launch) to your own data path. For the EuRoC dataset, "mav0" needs to be included in the path.
 
-**2**: Change "saving_dir" in the same file to the path where you want to save the map and trajectory. **It must be an existing folder.**
+**2**: Change "saving_dir" in the same file to the path where you want to save the map and trajectory. It is created if it doesn't exist.
 
 **3**: Run the launch file:
 
@@ -117,8 +145,8 @@ The launch files for VO/VIO, map optimization, and relocalization are placed in 
 roslaunch air_slam vo_euroc.launch 
 ```
 
-### Map Optimization
-**1**: Change "map_root" in [MR launch file](launch/map_refinement/mr_euroc.launch) to your own map path.
+#### Map Optimization
+**1**: Change "map_root" in [MR launch file](ros1_packages/airslam/launch/map_refinement/mr_euroc.launch) to your own map path.
 
 **2**: Run the launch file:
 
@@ -126,8 +154,8 @@ roslaunch air_slam vo_euroc.launch
 roslaunch air_slam mr_euroc.launch 
 ```
 
-### Relocalization
-**1**: Change "dataroot" in [Reloc launch file](launch/relocalization/reloc_euroc.launch) to your own query data path.
+#### Relocalization
+**1**: Change "dataroot" in [Reloc launch file](ros1_packages/airslam/launch/relocalization/reloc_euroc.launch) to your own query data path.
 
 **2**: Change "map_root" in the same file to your own map path.
 
@@ -137,8 +165,37 @@ roslaunch air_slam mr_euroc.launch
 roslaunch air_slam reloc_euroc.launch 
 ```
 
+### ROS 2
+All paths are launch arguments. `ros2 launch air_slam_ros2 <launch file> --show-args` lists all of them.
+
+#### Mapping
+With a dataset folder (for the EuRoC dataset, "mav0" needs to be included in the path):
+
+```
+ros2 launch air_slam_ros2 visual_odometry.launch.py dataset:=euroc dataroot:=/path/to/mav0 saving_dir:=/path/to/map
+```
+
+With topics, i.e., a camera or a bag: leave out `dataroot`. The map is saved after Ctrl+C.
+
+```
+ros2 launch air_slam_ros2 visual_odometry.launch.py dataset:=euroc saving_dir:=/path/to/map \
+    left_image_topic:=/cam0/image_raw right_image_topic:=/cam1/image_raw imu_topic:=/imu0
+```
+
+The default topics are in the camera config. Topics that end with `/compressed` are read as compressed images. The images have to be processed in real time, otherwise the oldest waiting ones are dropped; the number is printed at the end.
+
+#### Map Optimization
+```
+ros2 launch air_slam_ros2 map_refinement.launch.py dataset:=euroc map_root:=/path/to/map
+```
+
+#### Relocalization
+```
+ros2 launch air_slam_ros2 relocalization.launch.py dataset:=euroc map_root:=/path/to/map dataroot:=/path/to/query_images
+```
+
 ### Other datasets
-[Launch folder](launch) and [config folder](configs) respectively provide the launch files and configuration files for other datasets in the paper. If you want to run AirSLAM with your own dataset, you need to create your own camera file, configuration file, and launch file. 
+The [config folder](configs) provides the configuration files for the other datasets in the paper. With ROS, every dataset has its own file in the [launch folder](ros1_packages/airslam/launch). With ROS 2, choose it with `dataset:=` (`euroc`, `euroc_dark`, `oivio`, `uma_bumblebee` or `tartanair`). If you want to run AirSLAM with your own dataset, you need to create your own camera file and configuration file, and then a launch file (ROS) or the arguments `config_path:=` and `camera_config_path:=` (ROS 2).
 
 
 ## :writing_hand: TODO List
