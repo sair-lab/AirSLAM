@@ -1,0 +1,19 @@
+<launch>
+  <!-- Headless AirVO run on a UMA-VI (Bumblebee2 stereo) sequence with the authors'
+       configs; the node is required, so roslaunch ends when the sequence is done. -->
+  <arg name="config_path" default="$(find air_vo)/configs/configs_uma_bumblebee_indoor.yaml" />
+  <arg name="camera_config_path" default="$(find air_vo)/configs/uma_bumblebee.yaml" />
+  <arg name="dataroot" />
+  <arg name="model_dir" />
+  <arg name="saving_dir" />
+  <arg name="traj_path" />
+
+  <node name="air_vo" pkg="air_vo" type="air_vo" output="screen" required="true">
+    <param name="config_path" type="string" value="$(arg config_path)" />
+    <param name="dataroot" type="string" value="$(arg dataroot)" />
+    <param name="camera_config_path" type="string" value="$(arg camera_config_path)" />
+    <param name="model_dir" type="string" value="$(arg model_dir)" />
+    <param name="saving_dir" type="string" value="$(arg saving_dir)" />
+    <param name="traj_path" type="string" value="$(arg traj_path)" />
+  </node>
+</launch>
